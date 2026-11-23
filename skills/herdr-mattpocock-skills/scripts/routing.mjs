@@ -12,7 +12,7 @@ export const projectConfigPath = project => path.join(project, '.agents', 'herdr
 export const isSet = v => typeof v === 'string' && v.trim() !== '' && !['default', 'inherit', 'current'].includes(v);
 export const isRolePlaceholder = role => role?.tool === '' && role.model === '' && !role.inherit && role.enabled === undefined;
 const formerGrillRoles = ['wayfinder', 'griller', 'spec-writer'];
-const retiredRoles = new Set([...formerGrillRoles, 'checker', 'worker']);
+const retiredRoles = new Set([...formerGrillRoles, 'worker']);
 export const currentRole = name => formerGrillRoles.includes(name) ? 'grill' : name;
 
 export function roleSkills(value) {

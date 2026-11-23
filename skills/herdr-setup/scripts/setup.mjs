@@ -77,7 +77,7 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     const name = currentRole(inputName);
     const skillsOnly = object(choice) && choice.skills !== undefined && Object.keys(choice).length === 1;
     if (name === 'secretary' && !skillsOnly) throw new Error('秘书沿用当前会话，支持配置 skills');
-    if (!/^[a-z][\w-]*$/.test(name) || ['griller', 'checker', 'worker', 'tester', 'constructor'].includes(name)) throw new Error(`无效身份 ${name}`);
+    if (!/^[a-z][\w-]*$/.test(name) || ['griller', 'worker', 'constructor'].includes(name)) throw new Error(`无效身份 ${name}`);
     if (choice === null) {
       for (const key of Object.keys(roles)) if (currentRole(key) === name) delete roles[key];
       continue;
@@ -97,7 +97,11 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     if (!model || ['inherit', 'current'].includes(model)) throw new Error(`请填写 ${name} 使用的模型，或明确选 default`);
     const effort = String(choice.effort ?? (sameTool ? old.effort : undefined) ?? '').trim() || 'high';
     if (['inherit', 'current'].includes(effort)) throw new Error(`请填写 ${name} 的思考等级，或选 default`);
-    const role = { carrier: 'auto', ...template.roles[name], ...old, ...skills, tool, model, effort };
+    const carrier = choice.carrier === undefined ? undefined : String(choice.carrier).trim();
+    if (carrier !== undefined && !['herdr', 'auto', 'background', 'native'].includes(carrier)) {
+      throw new Error(`${name} 的 carrier 须为 herdr、auto、background 或 native`);
+    }
+    const role = { carrier: 'auto', ...template.roles[name], ...old, ...skills, ...(carrier && { carrier }), tool, model, effort };
     delete role.inherit;
     delete role.enabled;
     roles[name] = role;

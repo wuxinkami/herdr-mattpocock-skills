@@ -14,9 +14,10 @@ const skillsDir = fileURLToPath(new URL('../skills/', import.meta.url));
 const hms = path.join(skillsDir, 'herdr-mattpocock-skills/scripts/hms.mjs');
 const setup = path.join(skillsDir, 'herdr-setup/scripts/setup.mjs');
 const legacyHeader = '| 会话 ID | Agent 工具 | 实际模型 | 思考等级 |';
-const header = '| 会话 ID | Agent 工具 | 实际模型 | 思考等级 | 身份 |';
-const secretaryRow = '| main-session | codex | host-model | max | secretary（用户指令与团队通信） |';
-const teamStart = `${header}\n| --- | --- | --- | --- | --- |\n${secretaryRow}\n`;
+const identityHeader = `${legacyHeader} 身份 |`;
+const header = `${identityHeader} 执行方式 |`;
+const secretaryRow = '| main-session | codex | host-model | max | secretary（用户指令与团队通信） | 显式 |';
+const teamStart = `${header}\n| --- | --- | --- | --- | --- | --- |\n${secretaryRow}\n`;
 const files = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(e =>
   e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)]).sort();
 const teamFiles = (f, record) => [f.config, record, stateFile(f.project), path.join(path.dirname(stateFile(f.project)), '.gitignore')].sort();
@@ -115,7 +116,7 @@ function fixture(t, { tool = {}, role = {}, output, fail = false } = {}) {
   return { dir, project, agent, config, calls, socket, env, command, run, init, team, read, sent, ref: id => loadRef(env, id) };
 }
 
-test('每轮团队只有一份含身份的会话表，确认与参数预览沿用此表', t => {
+test('每轮团队只有一份含执行方式的会话索引，确认与参数预览沿用此表', t => {
   const f = fixture(t);
   const r = f.team();
   assert.match(path.basename(r.record), /^\d{8}-\d{6}-排障信息\.md$/);
@@ -123,7 +124,7 @@ test('每轮团队只有一份含身份的会话表，确认与参数预览沿�
   assert.equal(f.read(r), teamStart);
   assert.match(r.round, /^rnd:[A-Za-z0-9_-]{12}$/);
   const index = fs.readFileSync(r.record, 'utf8');
-  assert.ok(index.includes(r.round) && index.includes('codex resume main-session'));
+  assert.equal(index, `# HMS 会话索引\n\n轮次 \`${r.round}\`\n\n${teamStart}`);
   assert.equal(fs.readFileSync(stateFile(f.project)).subarray(0, 16).toString(), 'SQLite format 3\u0000');
   const confirmed = f.run(['record', 'confirm', '--context', r.context, '--confirmed', '同意当前配置']);
   assert.equal(confirmed.record, r.record);
@@ -367,14 +368,15 @@ test('显式面板通过 Herdr 直接收到原文并登记原生 ID，不用派�
   const dispatched = f.sent().find(c => c[0] === 'agent' && c[1] === 'prompt');
   assert.ok(dispatched[3].endsWith(body));
   assert.ok(dispatched[3].includes(`--context ${r.context}`));
-  assert.match(dispatched[3], /--parent hms:[A-Za-z0-9_-]{12}\s/);
+  assert.match(dispatched[3], /不要自行开关显式面板/);
+  assert.match(dispatched[3], /严禁联系秘书代问/);
   assert.match(dispatched[3], /--to hms:[A-Za-z0-9_-]{12}\s/);
   assert.ok(!dispatched[3].includes(legacyContext));
   assert.match(dispatched[3], /纯前端票由你主责/);
   assert.doesNotMatch(dispatched[3], /roles\/frontend\.md/);
   assert.ok(!dispatched[3].includes('读取派工文件'));
   assert.ok(dispatched.includes('--wait') && dispatched.includes('working'));
-  assert.ok(f.read(r).includes('| visible-session | mock | observed-model | high | frontend（前端实现） |'));
+  assert.ok(f.read(r).includes('| visible-session | mock | observed-model | high | frontend（前端实现） | 显式 |'));
   assert.deepEqual(files(f.project), teamFiles(f, r.record));
 });
 
@@ -392,7 +394,7 @@ test('匿名 CLI 成功后登记身份，退出非零时保留诊断和退出码
     assert.ok(prompt.endsWith(body));
     assert.match(prompt, /承担搜索、代码探索或 research/);
     assert.doesNotMatch(prompt, /roles\/searcher\.md/);
-    const member = '| anonymous-session | mock | actual-model | high | searcher（搜索与研究） |\n';
+    const member = '| anonymous-session | mock | actual-model | high | searcher（搜索与研究） | 匿名 |\n';
     assert.equal(f.read(r), teamStart + (fail ? '' : member));
     const tracked = f.run(['ls', '--round', r.round, '--run', result.run]);
     assert.equal(tracked.status, fail ? 'failed' : 'completed');
@@ -421,7 +423,7 @@ test('Claude 原生结果记录实际模型映射，未核实的 effort 不冒�
     const r = f.team();
     const result = f.run(['run', 'searcher', '--context', r.context, '--task', 'claude', '--prompt', '只读']);
     assert.equal(result.recorded, !failed);
-    const row = '| claude-session | mock | deepseek-v4.1-flash | 未核实 | searcher（搜索与研究） |\n';
+    const row = '| claude-session | mock | deepseek-v4.1-flash | 未核实 | searcher（搜索与研究） | 匿名 |\n';
     assert.equal(f.read(r), teamStart + (failed ? '' : row));
   }
 });
@@ -442,17 +444,18 @@ test('启动失败或没有返回原生 ID 的 CLI 不登记', t => {
   assert.equal(idless.read(team), teamStart);
 });
 
-test('原生与直接 CLI 可以补登记在同一表里，不创建另一轮记录', t => {
+test('原生执行和无 run 的会话均可补登记，保留已核实的执行方式', t => {
   const f = fixture(t);
-  const r = f.team();
-  f.run(['record', 'add', '--context', r.context, '--role', 'reviewer', '--tool', 'codex', '--session-id', 'native-session', '--model', 'native-model', '--effort', 'high']);
+  const r = f.team(['--set', 'reviewer.tool=codex', '--set', 'reviewer.model=host-model', '--set', 'reviewer.carrier=native']);
+  const { run } = f.run(['native', 'reviewer', '--context', r.context, '--caller', 'codex', '--task', 'review', '--prompt', '审查']);
+  f.run(['record', 'add', '--context', r.context, '--run', run, '--role', 'reviewer', '--tool', 'codex', '--session-id', 'native-session', '--model', 'host-model', '--effort', 'high']);
   assert.equal(f.run(['record', 'add', '--record', r.record, '--tool', 'dsh']).added, false);
   const add = ['record', 'add', '--mode', 'complex', '--record', r.record, '--role', 'searcher', '--tool', 'dsh'];
   assert.equal(f.run(add).added, false);
   assert.equal(f.run([...add, '--session-id', '未取得']).added, false);
   assert.equal(f.run([...add, '--session-id', 'dsh-session']).added, true);
-  assert.ok(f.read(r).includes('| native-session | codex | native-model | high | reviewer（审查） |'));
-  assert.ok(f.read(r).includes('| dsh-session | dsh | 未核实 | 未核实 | searcher（搜索与研究） |'));
+  assert.ok(f.read(r).includes('| native-session | codex | host-model | high | reviewer（审查） | 匿名 |'));
+  assert.ok(f.read(r).includes('| dsh-session | dsh | 未核实 | 未核实 | searcher（搜索与研究） | 未核实 |'));
   assert.deepEqual(files(f.project), teamFiles(f, r.record));
 });
 
@@ -483,7 +486,7 @@ test('启动时等待交互的面板在补发确认后登记一次', t => {
   assert.equal(sent.recorded, true);
   assert.equal(sent.sessionId, 'visible-session');
   f.run(['prompt', pending.address, '--prompt', '后续问题']);
-  assert.equal(f.read(r), teamStart + '| visible-session | mock | observed-model | high | frontend（前端实现） |\n');
+  assert.equal(f.read(r), teamStart + '| visible-session | mock | observed-model | high | frontend（前端实现） | 显式 |\n');
 });
 
 test('面板已有任务活动但无原生 ID 时返回未登记，表中没有占位行', t => {
@@ -517,7 +520,7 @@ test('Herdr 未上报 ID 时，Codex 状态栏与 Claude 面板的原生进程�
     const result = f.run(['spawn', 'frontend', '--context', r.context, '--task', agent, '--prompt', '测试']);
     assert.equal(result.sessionId, uuid);
     assert.equal(result.recorded, true);
-    assert.ok(f.read(r).includes(`| ${uuid} | ${agent} | observed-model | high | frontend（前端实现） |`));
+    assert.ok(f.read(r).includes(`| ${uuid} | ${agent} | observed-model | high | frontend（前端实现） | 显式 |`));
   }
 });
 
@@ -671,9 +674,29 @@ test('继续确认和补登旧路径团队表时沿用同一份表', t => {
   assert.equal(confirmed.record, legacy);
   f.run(['record', 'add', '--context', confirmed.context, '--tool', 'codex', '--session-id', 'native-session']);
   assert.equal(f.run(['record', 'add', '--mode', 'complex', '--record', legacy, '--tool', 'dsh']).added, false);
-  assert.equal(f.read(team), teamStart + '| native-session | codex | 未核实 | 未核实 | 未核实 |\n');
+  assert.equal(f.read(team), teamStart + '| native-session | codex | 未核实 | 未核实 | 未核实 | 未核实 |\n');
   assert.deepEqual(f.run(['ls', '--record', legacy]).sessions.map(row => row[0]), ['main-session', 'native-session']);
   assert.deepEqual(files(f.project), teamFiles(f, legacy));
+});
+
+test('旧五列索引可导入，重建六列索引时保留已有执行方式', t => {
+  const f = fixture(t);
+  const dir = path.join(path.dirname(f.config), 'session');
+  fs.mkdirSync(dir);
+  const previous = path.join(dir, '20261118-000000-旧索引.md');
+  fs.writeFileSync(previous, `# HMS 会话索引\n\n轮次 \`rnd:history\`\n\n秘书恢复命令\n\n${identityHeader}\n| --- | --- | --- | --- | --- |\n| history | codex | former-model | high | frontend（前端实现） |\n`);
+  const imported = f.run(['ls', '--record', previous]);
+  assert.equal(imported.record, previous);
+  assert.equal(f.read(imported), `${header}\n| --- | --- | --- | --- | --- | --- |\n| history | codex | former-model | high | frontend（前端实现） | 未核实 |\n`);
+  assert.doesNotMatch(fs.readFileSync(previous, 'utf8'), /秘书恢复命令/);
+
+  const record = path.join(dir, '20261118-000001-新索引.md');
+  const table = teamStart + '| review | codex | actual-model | high | reviewer（审查） | 匿名 |\n';
+  fs.writeFileSync(record, table);
+  const { round } = f.run(['ls', '--record', record]);
+  fs.unlinkSync(record);
+  f.run(['ls', '--round', round]);
+  assert.equal(f.read({ record }), table);
 });
 
 test('旧简单 context 停止追加历史表，转团队另起一表', t => {
@@ -683,7 +706,7 @@ test('旧简单 context 停止追加历史表，转团队另起一表', t => {
   delete old.title;
   old.schemaVersion = 5;
   old.record = path.join(path.dirname(f.config), '20261118-000000-旧任务.md');
-  const history = `${header}\n| --- | --- | --- | --- |\n| old-frontend | claude | 实际型号 | high |\n`;
+  const history = `${legacyHeader}\n| --- | --- | --- | --- |\n| old-frontend | claude | 实际型号 | high |\n`;
   fs.writeFileSync(old.record, history);
   const args = ['--context', Buffer.from(JSON.stringify(old)).toString('base64url'), '--record', old.record];
   assert.equal(f.run(['record', 'add', ...args, '--tool', 'codex']).added, false);
@@ -945,7 +968,7 @@ test('同轮补配 grill，规格与工单的回报可交给 PM', t => {
   assert.match(prompt, /`to-spec`[\s\S]*`to-tickets`/);
   assert.ok(prompt.endsWith(body));
   assert.ok(prompt.includes(`--context ${updated.context}`));
-  assert.ok(fs.readFileSync(team.record, 'utf8').includes(`| ${worker.sessionId} | claude | ${specModel} | high | grill（需求对齐、规格与工单） |`));
+  assert.ok(fs.readFileSync(team.record, 'utf8').includes(`| ${worker.sessionId} | claude | ${specModel} | high | grill（需求对齐、规格与工单） | 显式 |`));
   const reply = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(prompt)[1];
   const next = '在本会话执行 to-spec 和 to-tickets';
   f.run(['prompt', worker.address, '--prompt', next], { env });
@@ -953,6 +976,9 @@ test('同轮补配 grill，规格与工单的回报可交给 PM', t => {
   const refs = '规格 .scratch/feature/spec.md，工单 .scratch/feature/issues/';
   const notified = f.run(['notify', '--to', reply, '--task', task, '--role', 'grill', '--status', 'completed', '--summary', refs], { env });
   assert.equal(notified.to, secretary.pane_id);
+  assert.equal(notified.silent, true);
+  assert.equal(notified.delivered, false);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === secretary.pane_id).prompts, undefined);
   const result = f.run(['ls', '--round', team.round, '--run', worker.run], { env });
   assert.equal(result.status, 'completed');
   assert.equal(result.summary, refs);
@@ -964,6 +990,9 @@ test('同轮补配 grill，规格与工单的回报可交给 PM', t => {
   assert.notEqual(pm.pane, worker.pane);
   assert.equal(pm.record, worker.record);
   const pmPrompt = f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts[0];
+  assert.match(pmPrompt, /开发期面向用户的业务、技术或行为分歧[\s\S]*直接在本面板/);
+  assert.match(pmPrompt, /严禁向秘书发送业务确认请求/);
+  assert.match(pmPrompt, /ops spawn \/ .*ops close/);
   assert.ok(pmPrompt.endsWith(`执行 implement-spec。${refs}`));
 });
 
@@ -1013,7 +1042,7 @@ test('普通 Wayfinder 票各开新 grill，原型独立，兼容旧票的路由
     assert.equal(role, isPrototype ? 'prototype' : 'grill');
     assert.deepEqual([worker.role, worker.tool, worker.model, worker.effort, worker.record, worker.recorded, worker.delivered],
       [role, tool, model, effort, team.record, true, true]);
-    assert.ok(table.includes(`| ${worker.sessionId} | ${executable} | ${model} | ${effort} | ${role}（${isPrototype ? '原型验证' : '需求对齐、规格与工单'}） |`));
+    assert.ok(table.includes(`| ${worker.sessionId} | ${executable} | ${model} | ${effort} | ${role}（${isPrototype ? '原型验证' : '需求对齐、规格与工单'}） | 显式 |`));
     const pane = f.state().sessions.main.panes.find(p => p.pane_id === worker.pane);
     assert.ok(pane.prompts[0].startsWith(role + ' · '));
     assert.ok(pane.prompts[0].includes(`--context ${team.context}`));
@@ -1058,8 +1087,19 @@ test('重启后秘书恢复 Codex 和 Claude 的未完工会话，原回报地�
   f.mutateState(s => {
     s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === parent.pane; });
   });
-  const child = f.run(spawn('frontend', '实现'), { env: parentEnv });
-  const done = f.run(spawn('wayfinder', '已完成'), { env: parentEnv });
+  // 非秘书（PM）直接 spawn 默认被拦，改由 hms ops spawn 入队、秘书 drain 消费且 --reply-to 直绑 PM。
+  assert.match(f.run(spawn('frontend', '实现'), { env: parentEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  f.run(['ops', 'spawn', 'frontend', '--context', team.context, '--task', '实现', '--prompt', '处理 实现'], { env: parentEnv });
+  f.run(['ops', 'spawn', 'wayfinder', '--context', team.context, '--task', '已完成', '--prompt', '处理 已完成'], { env: parentEnv });
+  f.mutateState(s => {
+    s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === secretary.pane_id; });
+  });
+  const drained = f.run(['ops', 'drain', '--round', team.round], { env });
+  assert.equal(drained.processed, 2);
+  const child = drained.results[0].result;
+  const done = drained.results[1].result;
+  assert.equal(child.replyTo, parent.pane);
+  assert.equal(done.replyTo, parent.pane);
   const firstPrompt = worker => f.state().sessions.main.panes.find(p => p.pane_id === worker.pane).prompts[0];
   assert.deepEqual(firstPrompt(parent).match(/\$fixture-[abc]/g), ['$fixture-a']);
   assert.deepEqual(firstPrompt(child).match(/\$fixture-[abc]/g), ['$fixture-b', '$fixture-c']);
@@ -1067,7 +1107,9 @@ test('重启后秘书恢复 Codex 和 Claude 的未完工会话，原回报地�
   const reply = worker => /notify --to (hms:[A-Za-z0-9_-]+)/.exec(firstPrompt(worker))[1];
   const notify = (worker, status, summary) => ['notify', '--to', reply(worker), '--task', worker.task,
     '--role', worker.role, '--status', status, '--summary', summary, '--wait-ms', '0'];
-  f.run(notify(done, 'completed', '已确认'), { env });
+  const doneNotified = f.run(notify(done, 'completed', '已确认'), { env });
+  assert.equal(doneNotified.delivered, true);
+  assert.equal(doneNotified.to, parent.pane);
 
   const afterRestart = { ...secretary, pane_id: 'w1:p9', tab_id: 'w1:t9', terminal_id: 'new-secretary' };
   f.mutateState(s => {
@@ -1226,7 +1268,7 @@ test('双会话共存时按目标 socket 分屏启动 wayfinder，允许跨会�
   };
   f.clearCalls();
   const defSpawn = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'default', '--parent', 'w1:p4',
-    '--name', 'wf-default', '--task', 't-def', '--prompt', '执行 default 票'], { env: poisonedMainEnv });
+    '--direct', '--name', 'wf-default', '--task', 't-def', '--prompt', '执行 default 票'], { env: poisonedMainEnv });
   assert.equal(defSpawn.herdrSocket, f.sockets.default);
   assert.equal(defSpawn.workspace, 'w1');
   assert.equal(defSpawn.tab, 'w1:t-def');
@@ -1271,15 +1313,16 @@ test('prompt、notify、close 与再派工全程钉在绑定地址的 socket，�
   const mainChild = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'main', '--parent', 'w1:p4',
     '--name', 'wf-main', '--task', 't-main', '--prompt', '主任务'], { env: detachedDefaultEnv });
   const defChild = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'default', '--parent', 'w1:p4',
-    '--name', 'wf-def', '--task', 't-def', '--prompt', '默认任务'], { env: { ...detachedDefaultEnv, CODEX_THREAD_ID: 'def-thread' } });
+    '--direct', '--name', 'wf-def', '--task', 't-def', '--prompt', '默认任务'], { env: { ...detachedDefaultEnv, CODEX_THREAD_ID: 'def-thread' } });
 
   const mainDispatchPrompt = f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p99').prompts[0];
-  const notifyTo = /notify --to (\S+)/.exec(mainDispatchPrompt)[1];
-  const selfParent = /--parent (\S+)/.exec(mainDispatchPrompt)[1];
+  const notifyTo = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(mainDispatchPrompt)[1];
+  const selfReply = /--reply-to (hms:[A-Za-z0-9_-]+)/.exec(mainDispatchPrompt)[1];
+  assert.match(mainDispatchPrompt, /交接唯一 PM 用 --reply-to secretary/);
   assert.equal(f.ref(notifyTo).socket, f.sockets.main);
   assert.equal(f.ref(notifyTo).pane, 'w1:p4');
-  assert.equal(f.ref(selfParent).socket, f.sockets.main);
-  assert.equal(f.ref(selfParent).pane, 'w1:p99');
+  assert.equal(f.ref(selfReply).socket, f.sockets.main);
+  assert.equal(f.ref(selfReply).pane, 'w1:p99');
 
   // prompt 在进程环境指向 default 时仍严格命中 main 的 w1:p99。
   f.clearCalls();
@@ -1290,25 +1333,40 @@ test('prompt、notify、close 与再派工全程钉在绑定地址的 socket，�
   assert.equal(promptCalls[0].herdrSession, null);
   assert.deepEqual(f.state().sessions.default.panes.find(p => p.pane_id === 'w1:p99').prompts.length, 1);
 
-  // notify（含 agent_blocked 重试）全部钉在 main socket，不回落到 default。
+  // 目标为秘书的 notify 静默入库，不唤醒 main/w1:p4，也不串到 default/w1:p4。
   f.clearCalls();
-  f.run(['notify', '--to', notifyTo, '--task', 't-main', '--role', 'grill', '--status', 'completed', '--summary', '已完成'], { env: detachedDefaultEnv });
+  const silentReport = f.run(['notify', '--to', notifyTo, '--task', 't-main', '--role', 'grill', '--status', 'completed', '--summary', '已完成'], { env: detachedDefaultEnv });
+  assert.equal(silentReport.silent, true);
+  assert.equal(silentReport.delivered, false);
+  assert.equal(f.calls().filter(c => c.args[0] === 'agent' && c.args[1] === 'prompt').length, 0);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts, undefined);
+  assert.equal(f.state().sessions.default.panes.find(p => p.pane_id === 'w1:p4').prompts, undefined);
+
+  // 秘书用 --reply-to 指向 main/w1:p99（非秘书协调者）开子面板，notify（含 agent_blocked 重试）全部钉在 main socket。
+  f.mutateState(s => {
+    s.sessions.main.panes.find(p => p.pane_id === 'w1:p99').blockOnce = true;
+  });
+  f.clearCalls();
+  const grandchild = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'main', '--parent', 'w1:p4',
+    '--reply-to', selfReply, '--name', 'wf-grandchild', '--task', 't-sub', '--prompt', '子派工'], { env: detachedDefaultEnv });
+  assert.equal(grandchild.herdrSocket, f.sockets.main);
+  assert.equal(grandchild.tab, 'w1:t4');
+  assert.equal(grandchild.pane, 'w1:p100');
+  const subPrompt = f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p100').prompts[0];
+  const subNotifyTo = /notify --to (\S+)/.exec(subPrompt)[1];
+  assert.equal(f.ref(subNotifyTo).socket, f.sockets.main);
+  assert.equal(f.ref(subNotifyTo).pane, 'w1:p99');
+  f.clearCalls();
+  const subNotified = f.run(['notify', '--to', subNotifyTo, '--task', 't-sub', '--role', 'grill', '--status', 'completed', '--summary', '子任务完成'], { env: detachedDefaultEnv });
+  assert.equal(subNotified.delivered, true);
+  assert.equal(subNotified.to, 'w1:p99');
   const notifyCalls = f.calls().filter(c => c.args[0] === 'agent' && c.args[1] === 'prompt');
   assert.equal(notifyCalls.length, 2);
   for (const call of notifyCalls) {
     assert.equal(call.socket, f.sockets.main);
     assert.equal(call.herdrSession, null);
   }
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts.length, 1);
-  assert.equal(f.state().sessions.default.panes.find(p => p.pane_id === 'w1:p4').prompts, undefined);
-
-  // 子面板通过派工正文中的带 socket --parent 再派工，无需 --herdr-session，仍在 main/w1:t4 分屏。
-  f.clearCalls();
-  const grandchild = f.run(['spawn', 'wayfinder', '--context', team.context, '--parent', selfParent,
-    '--name', 'wf-grandchild', '--task', 't-sub', '--prompt', '子派工'], { env: detachedDefaultEnv });
-  assert.equal(grandchild.herdrSocket, f.sockets.main);
-  assert.equal(grandchild.tab, 'w1:t4');
-  assert.equal(grandchild.pane, 'w1:p100');
+  assert.equal(f.state().sessions.default.panes.find(p => p.pane_id === 'w1:p99').prompts.length, 1);
 
   // 地址与显式 --herdr-session 冲突、或脱离面板使用裸面板 ID 时拒绝执行。
   f.clearCalls();
@@ -1372,9 +1430,9 @@ test('进程归属、显式会话与原生会话 ID 冲突时均在创建面板�
     '--task', 't5', '--prompt', '不存在'], { expected: 1, env: poisonedEnv }).stderr, /未运行或不可用/);
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
 
-  // 显式指定 main 后，可按该会话内唯一的原生会话 ID 定位到 w1:p5 并分屏。
+  // 显式指定 main 后，可按该会话内唯一的原生会话 ID 定位到 w1:p5 并分屏（非秘书身份需显式 --direct）。
   const byNative = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'main',
-    '--session-id', 'unique-main-thread', '--task', 't-native', '--prompt', '按原生ID定位'], { env: poisonedEnv });
+    '--direct', '--session-id', 'unique-main-thread', '--task', 't-native', '--prompt', '按原生ID定位'], { env: poisonedEnv });
   assert.equal(byNative.herdrSocket, f.sockets.main);
   assert.equal(byNative.tab, 'w1:t5');
 
@@ -1485,4 +1543,316 @@ test('强制同标签页分屏，兼容旧 place=tab，拒绝 --place tab，sing
   assert.match(formerErr, /旧面板/);
   assert.equal(f.ref(/(hms:[A-Za-z0-9_-]+)/.exec(formerErr)[1]).socket, f.sockets.main);
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
+});
+
+test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基准配置差量并防延迟误关新任务', t => {
+  const secretary = { pane_id: 'w1:p4', workspace_id: 'w1', tab_id: 'w1:t4', terminal_id: 'term-sec',
+    agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-thread' }, matchCaller: true };
+  const f = multiSessionFixture(t, {
+    roles: {
+      pm: { tool: 'mock', model: 'pm-model', effort: 'high', carrier: 'herdr' },
+      frontend: { tool: 'mock', model: 'fe-model', effort: 'high', carrier: 'herdr' },
+      backend: { tool: 'mock', model: 'be-model', effort: 'high', carrier: 'herdr' },
+    },
+    sessions: { main: { panes: [secretary] } },
+  });
+  const secEnv = { CODEX_THREAD_ID: 'sec-thread', HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: 'w1:p4' };
+  const team = f.run(['init', '--mode', 'complex', '--title', '队列调度', '--on', 'pm,frontend,backend', '--confirmed', '同意'], { env: secEnv });
+  const pm = f.run(['spawn', 'pm', '--context', team.context, '--task', 'dev-lead', '--prompt', '担任技术总监'], { env: secEnv });
+  const pmPrompt = f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts[0];
+  const secAddr = /--secretary (hms:[A-Za-z0-9_-]+)/.exec(pmPrompt)[1];
+  const pmSelf = /--reply-to (hms:[A-Za-z0-9_-]+)/.exec(pmPrompt)[1];
+  const pmEnv = { CODEX_THREAD_ID: pm.sessionId, HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: pm.pane };
+  const wtBe = path.join(f.dir, 'wt-be');
+  const wtFe = path.join(f.dir, 'wt-fe');
+  const wtTest = path.join(f.dir, 'wt-test');
+  for (const d of [wtBe, wtFe, wtTest]) fs.mkdirSync(d);
+
+  // PM 批量入队 3 个面板（含本轮新确认的自定义显式 tester），长正文只存 SQLite、秘书仅收 1 行短单号唤醒。
+  const longPrompt = "实现复杂 API\n含 '单引号'、`反引号` 与 $(不执行) 以及多行验收标准";
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
+  const batch = JSON.stringify({
+    items: [
+      { role: 'backend', task: 'be-1', cwd: wtBe, fresh: true, prompt: longPrompt },
+      { role: 'frontend', task: 'fe-1', cwd: wtFe, fresh: true, prompt: '实现前端页面' },
+      { role: 'tester', task: 'qa-1', cwd: wtTest, fresh: true, prompt: '执行集成回归测试' },
+    ],
+  });
+  const queued = f.run([
+    'ops', 'spawn', '--context', team.context, '--batch', '--secretary', secAddr, '--reply-to', pmSelf,
+    '--request-id', 'plan-v1',
+    '--on', 'tester', '--set', 'tester.tool=mock', '--set', 'tester.model=qa-model', '--set', 'tester.carrier=herdr',
+    '--confirmed', 'PM 面板确认新增显式 tester',
+  ], { env: pmEnv, input: batch });
+  assert.equal(queued.count, 3);
+  assert.equal(queued.notifiedSecretary, true);
+  assert.equal(queued.secretaryPane, 'w1:p4');
+  const secPrompts = f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts;
+  assert.equal(secPrompts.length, 1);
+  assert.match(secPrompts[0], /^HMS_OPS round=rnd:[A-Za-z0-9_-]{12} action=spawn count=3 /);
+  assert.ok(!secPrompts[0].includes(longPrompt));
+
+  // 非秘书执行 ops drain 必须被拦。
+  assert.match(f.run(['ops', 'drain', '--round', team.round], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+
+  // 秘书消费队列：自动更新 context、锁定绝对 cwd、原样直投长正文、汇报直绑 PM，并回传一份 HMS_OPS_RESULT 给 PM。
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
+  const drained = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
+  assert.equal(drained.processed, 3);
+  assert.notEqual(drained.context, team.context);
+  assert.equal(drained.receipts.length, 1);
+  assert.equal(drained.receipts[0].to, pm.pane);
+  assert.equal(drained.receipts[0].delivered, true);
+
+  const [beRes, feRes, qaRes] = drained.results.map(r => r.result);
+  assert.deepEqual([beRes.cwd, feRes.cwd, qaRes.cwd], [wtBe, wtFe, wtTest]);
+  assert.deepEqual([beRes.replyTo, feRes.replyTo, qaRes.replyTo], [pm.pane, pm.pane, pm.pane]);
+  const bePane = f.state().sessions.main.panes.find(p => p.pane_id === beRes.pane);
+  assert.ok(bePane.prompts[0].endsWith(longPrompt));
+  const beNotifyTo = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(bePane.prompts[0])[1];
+  const beNotified = f.run(['notify', '--to', beNotifyTo, '--task', 'be-1', '--role', 'backend', '--status', 'completed', '--summary', '接口完成'], { env: pmEnv });
+  assert.equal(beNotified.delivered, true);
+  assert.equal(beNotified.to, pm.pane);
+  // 秘书面板仍只有当初那 1 条 HMS_OPS 唤醒，未被实现者回报打扰。
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts.length, 1);
+
+  // 过期基准 ctx 携带冲突配置差量入队后，drain 拒绝覆盖。
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
+  const stale = f.run([
+    'ops', 'spawn', 'tester', '--context', team.context, '--task', 'qa-conflict', '--prompt', '冲突测试',
+    '--secretary', secAddr, '--on', 'tester', '--set', 'tester.tool=mock', '--set', 'tester.model=stale-model',
+    '--set', 'tester.carrier=herdr', '--confirmed', '基于旧 ctx 改 tester',
+  ], { env: pmEnv });
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
+  const conflictDrain = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
+  assert.equal(conflictDrain.results[0].status, 'failed');
+  assert.match(conflictDrain.results[0].error, /冲突变更/);
+  assert.equal(f.run(['ops', 'status', stale.ops[0].op], { env: secEnv }).status, 'failed');
+
+  // 正常经 ops close 关闭 frontend；但若单例 PM 面板已开始新任务，延迟 ops close 必须拒绝误关。
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
+  f.run(['ops', 'close', feRes.address, '--round', team.round, '--secretary', secAddr], { env: pmEnv });
+  f.run(['ops', 'close', pm.address, '--round', team.round, '--secretary', secAddr], { env: pmEnv });
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
+  // 在消费关闭队列前，先在单例 PM 面板上派一个新任务，验证延迟关闭不会误杀新任务。
+  const pmNext = f.run(['spawn', 'pm', '--context', drained.context, '--task', 'dev-lead-2', '--prompt', '继续下一阶段'], { env: secEnv });
+  assert.equal(pmNext.reused, true);
+  const closeDrain = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
+  assert.equal(closeDrain.results[0].status, 'completed');
+  assert.equal(closeDrain.results[0].result.closed, feRes.pane);
+  assert.equal(closeDrain.results[1].status, 'failed');
+  assert.match(closeDrain.results[1].error, /已开始更新的任务/);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).closed, false);
+});
+
+test('CLI 硬护栏拦截非秘书直接 spawn/close 与对秘书普通 prompt，严格解析 --direct 且静默回报不进 pendingReports', t => {
+  const secretary = { pane_id: 'w1:p4', workspace_id: 'w1', tab_id: 'w1:t4', terminal_id: 'term-sec',
+    agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-thread' }, matchCaller: true };
+  const f = multiSessionFixture(t, {
+    roles: {
+      pm: { tool: 'mock', model: 'pm-model', effort: 'high', carrier: 'herdr' },
+      frontend: { tool: 'mock', model: 'fe-model', effort: 'high', carrier: 'herdr' },
+    },
+    sessions: { main: { panes: [secretary] } },
+  });
+  const secEnv = { CODEX_THREAD_ID: 'sec-thread', HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: 'w1:p4' };
+  const team = f.run(['init', '--mode', 'complex', '--title', '护栏测试', '--on', 'pm,frontend', '--confirmed', '同意'], { env: secEnv });
+  const pm = f.run(['spawn', 'pm', '--context', team.context, '--task', 'implement', '--prompt', '实施'], { env: secEnv });
+  const pmPrompt = f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts[0];
+  const secAddr = /--secretary (hms:[A-Za-z0-9_-]+)/.exec(pmPrompt)[1];
+  const pmNotifyTo = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(pmPrompt)[1];
+  const pmEnv = { CODEX_THREAD_ID: pm.sessionId, HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: pm.pane };
+  const fe = f.run(['spawn', 'frontend', '--context', team.context, '--task', 'ui', '--prompt', '写界面', '--reply-to', pm.address], { env: secEnv });
+
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
+  // 非秘书直接 spawn / --direct=false / --direct false / 非法布尔值均拦截。
+  assert.match(f.run(['spawn', 'frontend', '--context', team.context, '--task', 'x', '--prompt', '直开'], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  assert.match(f.run(['spawn', 'frontend', '--context', team.context, '--task', 'x', '--prompt', '直开', '--direct=false'], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  assert.match(f.run(['spawn', 'frontend', '--context', team.context, '--task', 'x', '--prompt', '直开', '--direct', 'false'], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  assert.match(f.run(['spawn', 'frontend', '--context', team.context, '--task', 'x', '--prompt', '直开', '--direct=maybe'], { env: pmEnv, expected: 1 }).stderr, /布尔值/);
+  // 非秘书直接 close / --direct=false / --direct false 均拦截。
+  assert.match(f.run(['close', fe.address], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  assert.match(f.run(['close', fe.address, '--direct=false'], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  assert.match(f.run(['close', fe.address, '--direct', 'false'], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
+  // 彻底堵死 429 路径：非秘书对秘书面板发普通 prompt（无论用短地址还是裸 pane ID）均硬拒绝。
+  assert.match(f.run(['prompt', secAddr, '--prompt', '请帮我转问用户 429 分歧'], { env: pmEnv, expected: 1 }).stderr, /禁止非秘书成员向秘书发送普通 prompt/);
+  assert.match(f.run(['prompt', 'w1:p4', '--prompt', '请帮我转问用户 429 分歧'], { env: pmEnv, expected: 1 }).stderr, /禁止非秘书成员向秘书发送普通 prompt/);
+  // 但 PM 对 frontend 的点对点 prompt 正常放行。
+  assert.equal(f.run(['prompt', fe.address, '--prompt', '继续调整按钮文案'], { env: pmEnv }).delivered, true);
+
+  // PM 对秘书 notify 自动静默写库、不唤醒秘书，且不进入 recover 的 pendingReports。
+  const silent = f.run(['notify', '--to', pmNotifyTo, '--task', 'implement', '--role', 'pm', '--status', 'completed', '--summary', '阶段完成'], { env: pmEnv });
+  assert.equal(silent.silent, true);
+  assert.equal(silent.delivered, false);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts, undefined);
+  f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
+  assert.deepEqual(f.run(['recover', '--round', team.round], { env: secEnv }).pendingReports, []);
+
+  // 秘书处于 blocked 时，PM 调 ops spawn 仍安全入队不丢单，提示用户处理或授权 --direct。
+  f.mutateState(s => {
+    s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; });
+    s.sessions.main.panes.find(p => p.pane_id === 'w1:p4').agent_status = 'blocked';
+  });
+  const blockedQueue = f.run(['ops', 'spawn', 'frontend', '--context', team.context, '--task', 'ui-2', '--prompt', '等秘书恢复', '--secretary', secAddr], { env: pmEnv });
+  assert.equal(blockedQueue.notifiedSecretary, false);
+  assert.match(blockedQueue.note, /--direct/);
+  assert.equal(f.run(['ops', 'status', blockedQueue.ops[0].op], { env: pmEnv }).status, 'pending');
+
+  // 仅当用户明确授权传 --direct 时，应急直关放行；附 --op 可同步结单避免秘书恢复后重关。
+  const closeQueued = f.run(['ops', 'close', fe.address, '--round', team.round, '--request-id', 'close-fe-1'], { env: pmEnv });
+  assert.equal(closeQueued.notifiedSecretary, false);
+  const directClosed = f.run(['close', fe.address, '--direct', '--op', closeQueued.ops[0].op], { env: pmEnv });
+  assert.equal(directClosed.closed, fe.pane);
+  assert.equal(directClosed.op, closeQueued.ops[0].op);
+  assert.equal(f.run(['ops', 'status', closeQueued.ops[0].op], { env: pmEnv }).status, 'completed');
+  // 已关面板按原 request-id 重提 ops close 幂等返回，不报面板离线。
+  const closeDedup = f.run(['ops', 'close', fe.address, '--round', team.round, '--request-id', 'close-fe-1'], { env: pmEnv });
+  assert.equal(closeDedup.ops[0].deduped, true);
+  assert.equal(closeDedup.ops[0].status, 'completed');
+});
+
+test('队列原子批量校验、差量自重试不冲突、重启重绑待办面板、简单模式回报直达与 claimOp 互斥', async t => {
+  const storeMod = await import('../skills/herdr-mattpocock-skills/scripts/store.mjs');
+
+  // 1. 简单模式 spawn + notify 走 Herdr 直达，不被静默吞掉。
+  const simpleF = fixture(t);
+  const simpleInit = simpleF.init(['--mode', 'simple']);
+  const simpleSpawn = simpleF.run(['spawn', 'frontend', '--context', simpleInit.context, '--task', 'simple-ui', '--prompt', '简单模式任务']);
+  const simplePrompt = simpleF.sent().find(c => c[0] === 'agent' && c[1] === 'prompt')[3];
+  const simpleReplyTo = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(simplePrompt)[1];
+  const simpleNotified = simpleF.run(['notify', '--to', simpleReplyTo, '--task', 'simple-ui', '--role', 'frontend', '--status', 'completed', '--summary', '直达发起者']);
+  assert.equal(simpleNotified.delivered, true);
+  assert.equal(simpleNotified.silent, undefined);
+  assert.equal(simpleSpawn.record, null);
+
+  // 2. 批量入队第二项校验失败时整批回滚不留脏数据；携带 configDelta 首次 recorded: false 后重试不自判冲突；claimOp 互斥不双认领。
+  const f = fixture(t);
+  const r = f.team(['--confirmed', '同意当前配置']);
+  const badBatch = JSON.stringify([
+    { role: 'frontend', task: 'ok-1', prompt: '正常项' },
+    { role: 'frontend', task: 'bad-2', fresh: true, prompt: '缺 cwd 应整批失败' },
+  ]);
+  const badRes = spawnSync(process.execPath, [...f.command(['ops', 'spawn', '--context', r.context, '--batch'])], {
+    cwd: f.project, env: f.env, encoding: 'utf8', input: badBatch,
+  });
+  assert.equal(badRes.status, 1);
+  assert.deepEqual(f.run(['ops', 'status', '--round', r.round]).ops, []);
+
+  const deltaQueued = f.run([
+    'ops', 'spawn', 'tester', '--context', r.context, '--task', 'qa-retry', '--prompt', '带差量重试',
+    '--on', 'tester', '--set', 'tester.tool=mock', '--set', 'tester.model=qa-v1', '--set', 'tester.carrier=herdr',
+    '--confirmed', '确认新增 tester',
+  ]);
+  const opId = deltaQueued.ops[0].op;
+  // claimOp 互斥：二次认领返回 null（不双消费）。
+  const claimed1 = storeMod.claimOp(f.project, opId);
+  assert.equal(claimed1?.status, 'running');
+  assert.equal(storeMod.claimOp(f.project, opId), null);
+  storeMod.updateOp(f.project, opId, { status: 'pending' });
+
+  // 首次 drain 应用 configDelta 后遇到 recorded: false；重跑 ops apply 不自判冲突且认回原 run。
+  f.env.HMS_TEST_NO_HERDR_ID = '1';
+  const d1 = f.run(['ops', 'drain', '--round', r.round]);
+  assert.equal(d1.results[0].status, 'failed');
+  const firstRun = d1.results[0].result.run;
+  delete f.env.HMS_TEST_NO_HERDR_ID;
+  const d2 = f.run(['ops', 'apply', opId, '--round', r.round]);
+  assert.equal(d2.results[0].status, 'completed');
+  assert.equal(d2.results[0].result.run, firstRun);
+  assert.equal(d2.results[0].result.recoveredRun, true);
+
+  // 3. 重启恢复后，未消费的 ops_queue 自动重绑到新 PM 面板，消费回执与新成员 notify 均指向新 PM。
+  const sec = { pane_id: 'w1:p4', workspace_id: 'w1', tab_id: 'w1:t4', terminal_id: 'old-sec',
+    agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-thread' }, matchCaller: true };
+  const pmCfg = { tool: 'codex', model: 'pm-m', effort: 'high', carrier: 'herdr' };
+  const feCfg = { tool: 'claude-code', model: 'fe-m', effort: 'high', carrier: 'herdr' };
+  const mf = multiSessionFixture(t, {
+    roles: { pm: pmCfg, frontend: feCfg },
+    sessions: { main: { panes: [sec], launches: { codex: { ...pmCfg, agent: 'codex' }, claude: { ...feCfg, agent: 'claude' } } } },
+  });
+  for (const exe of ['codex', 'claude']) fs.writeFileSync(path.join(mf.dir, 'bin', exe), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const tplTools = JSON.parse(fs.readFileSync(path.join(skillsDir, 'herdr-setup/templates/routing.json'), 'utf8')).tools;
+  const routingFile = path.join(mf.project, '.agents/herdr/routing.json');
+  const cfg = JSON.parse(fs.readFileSync(routingFile, 'utf8'));
+  Object.assign(cfg.tools, { codex: tplTools.codex, 'claude-code': tplTools['claude-code'] });
+  fs.writeFileSync(routingFile, JSON.stringify(cfg));
+  const secEnv = { CODEX_THREAD_ID: 'sec-thread', HERDR_SOCKET_PATH: mf.sockets.main, HERDR_PANE_ID: 'w1:p4' };
+  const team = mf.run(['init', '--mode', 'complex', '--title', '队列恢复重绑', '--on', 'pm,frontend', '--confirmed', '同意'], { env: secEnv });
+  const pm = mf.run(['spawn', 'pm', '--context', team.context, '--task', 'lead', '--prompt', 'PM 协调'], { env: secEnv });
+  const pmEnv = { ...secEnv, HERDR_PANE_ID: pm.pane, CODEX_THREAD_ID: pm.sessionId };
+  mf.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
+  // PM 入队一个 frontend（未消费前发生重启）。
+  mf.run(['ops', 'spawn', 'frontend', '--context', team.context, '--task', 'after-restart', '--prompt', '重启后派工'], { env: pmEnv });
+
+  // 模拟重启：所有旧面板关闭，秘书在新面板 w1:p9 恢复并执行 recover，随后消费旧待办。
+  const newSec = { ...sec, pane_id: 'w1:p9', tab_id: 'w1:t9', terminal_id: 'new-sec', matchCaller: true };
+  mf.mutateState(s => {
+    s.sessions.main.panes.forEach(p => { p.closed = true; p.matchCaller = false; });
+    s.sessions.main.panes.push(newSec);
+  });
+  const resumedSecEnv = { ...secEnv, HERDR_PANE_ID: 'w1:p9' };
+  const rec = mf.run(['recover', '--round', team.round], { env: resumedSecEnv });
+  const resumedPmPane = mf.ref(rec.workers[0].address).pane;
+  assert.notEqual(resumedPmPane, pm.pane);
+  const drainedAfterRestart = mf.run(['ops', 'drain', '--round', team.round], { env: resumedSecEnv });
+  assert.equal(drainedAfterRestart.results[0].status, 'completed');
+  assert.equal(drainedAfterRestart.results[0].result.replyTo, resumedPmPane);
+  assert.equal(drainedAfterRestart.receipts[0].to, resumedPmPane);
+  assert.equal(drainedAfterRestart.receipts[0].delivered, true);
+});
+
+test('队列 request-id 幂等去重，delivered: true, recorded: false 重试认回原 run 不重复开 PM', t => {
+  const f = fixture(t);
+  const r = f.team(['--confirmed', '同意当前配置']);
+  const first = f.run(['ops', 'spawn', 'pm', '--context', r.context, '--task', 'lead', '--prompt', '接管开发', '--request-id', 'open-pm-1']);
+  const dup = f.run(['ops', 'spawn', 'pm', '--context', r.context, '--task', 'lead', '--prompt', '接管开发', '--request-id', 'open-pm-1']);
+  assert.equal(dup.ops[0].op, first.ops[0].op);
+  assert.equal(dup.ops[0].deduped, true);
+
+  // 首次 drain 时模拟面板已送达但暂未上报原生 ID（delivered: true, recorded: false）。
+  f.env.HMS_TEST_NO_HERDR_ID = '1';
+  const drain1 = f.run(['ops', 'drain', '--round', r.round]);
+  assert.equal(drain1.results[0].status, 'failed');
+  assert.equal(drain1.results[0].result.delivered, true);
+  assert.equal(drain1.results[0].result.recorded, false);
+  const originalRun = drain1.results[0].result.run;
+  const splitCountAfterFirst = f.sent().filter(c => c[0] === 'pane' && c[1] === 'split').length;
+  assert.equal(splitCountAfterFirst, 1);
+
+  // 原生 ID 就绪后按单号重跑 ops apply：认回原 run 与面板完成补登，绝不二次分屏。
+  delete f.env.HMS_TEST_NO_HERDR_ID;
+  const drain2 = f.run(['ops', 'apply', first.ops[0].op, '--round', r.round]);
+  assert.equal(drain2.results[0].status, 'completed');
+  assert.equal(drain2.results[0].result.run, originalRun);
+  assert.equal(drain2.results[0].result.recoveredRun, true);
+  assert.equal(drain2.results[0].result.recorded, true);
+  assert.equal(f.sent().filter(c => c[0] === 'pane' && c[1] === 'split').length, splitCountAfterFirst);
+  assert.ok(f.read(r).includes('| visible-session | mock | observed-model | high | pm（团队派工与收尾） | 显式 |'));
+});
+
+test('自定义 checker 与 tester 在 setup、resolve --set、record update 和 argv --context 间完整往返不丢失', t => {
+  const f = fixture(t);
+  // setup apply 允许 checker 与 tester，且支持显式 carrier=herdr。
+  const applied = spawnSync(process.execPath, [setup, 'apply', '--project', f.project], {
+    input: JSON.stringify({
+      roles: {
+        checker: { tool: 'mock', model: 'checker-model', effort: 'medium' },
+        tester: { tool: 'mock', model: 'tester-model', effort: 'high', carrier: 'herdr' },
+      },
+    }),
+    encoding: 'utf8',
+  });
+  assert.equal(applied.status, 0, applied.stderr);
+  const team = f.run(['init', '--on', 'checker,tester', '--confirmed', '确认自定义身份']);
+  assert.equal(f.ref(team.context).roleConfig.checker.model, 'checker-model');
+  assert.equal(f.ref(team.context).roleConfig.tester.carrier, 'herdr');
+  assert.equal(f.run(['argv', 'checker', '--context', team.context, '--headless']).model, 'checker-model');
+  assert.equal(f.run(['argv', 'tester', '--context', team.context]).model, 'tester-model');
+
+  // 临时通过 resolve --set 与 record update 覆盖 checker，回读 context 后依然保留。
+  const preview = f.run(['resolve', '--context', team.context, '--set', 'checker.model=round-checker', '--json']);
+  assert.equal(preview.roles.checker.model, 'round-checker');
+  const updated = f.run(['record', 'update', '--context', team.context, '--set', 'checker.model=round-checker', '--confirmed', '临时换 checker 型号']);
+  assert.equal(f.ref(updated.context).roleConfig.checker.model, 'round-checker');
+  assert.equal(f.run(['argv', 'checker', '--context', updated.context, '--headless']).model, 'round-checker');
 });

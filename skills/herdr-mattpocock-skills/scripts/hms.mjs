@@ -31,10 +31,11 @@ export const ROLE_USE = {
 const CARRIER = { current: '当前会话', herdr: 'Herdr 面板', auto: '匿名，优先原生', background: '匿名 CLI', native: '宿主原生 subagent' };
 const STATUSES = new Set(['completed', 'blocked', 'failed']);
 const INDEX_TITLE = '# HMS 会话索引';
-const RECORD_COLUMNS = ['会话 ID', 'Agent 工具', '实际模型', '思考等级', '身份'];
+const RECORD_COLUMNS = ['会话 ID', 'Agent 工具', '实际模型', '思考等级', '身份', '执行方式'];
+const RECORD_EXECUTION = { herdr: '显式', native: '匿名', background: '匿名' };
 const LEGACY_RECORD_DIR = '.agents/herdr';
 const RECORD_DIR = `${LEGACY_RECORD_DIR}/session`;
-const BOOL = new Set(['headless', 'force', 'takeover', 'fresh', 'json', 'help']);
+const BOOL = new Set(['headless', 'force', 'takeover', 'fresh', 'json', 'help', 'direct', 'silent', 'batch', 'retry']);
 
 // ---------- 通用 ----------
 
@@ -65,12 +66,30 @@ function parseArgs(argv) {
     const eq = a.indexOf('=');
     const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
     const name = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    if (BOOL.has(key)) { o[name] = true; continue; }
+    if (BOOL.has(key)) {
+      if (eq > 0) {
+        const raw = a.slice(eq + 1).trim().toLowerCase();
+        if (['true', '1'].includes(raw)) o[name] = true;
+        else if (['false', '0'].includes(raw)) o[name] = false;
+        else throw new Error(`--${key} 需要布尔值 true 或 false`);
+      } else if (i + 1 < argv.length && ['true', 'false', '1', '0'].includes(argv[i + 1].trim().toLowerCase())) {
+        const raw = argv[++i].trim().toLowerCase();
+        o[name] = raw === 'true' || raw === '1';
+      } else {
+        o[name] = true;
+      }
+      continue;
+    }
     let val = eq > 0 ? a.slice(eq + 1) : argv[++i];
     if (val === undefined) throw new Error(`--${key} 缺少值`);
     if (key === 'set') o.set.push(val); else o[name] = val;
   }
   return o;
+}
+
+function readStdinText() {
+  if (process.stdin.isTTY) return '';
+  return fs.readFileSync(0, 'utf8');
 }
 
 function need(o, ...keys) {
@@ -399,8 +418,8 @@ function saveContext(snap) {
 }
 
 function roleOf(snap, role, carrier, fresh = false) {
-  const implementer = ['frontend', 'backend'].includes(role);
-  if (fresh && (!implementer || carrier !== 'herdr')) throw new Error('票级新实现者用 spawn frontend|backend --fresh --cwd <本票 worktree>');
+  const freshAllowed = !['pm', 'translator', 'secretary'].includes(role);
+  if (fresh && (!freshAllowed || carrier !== 'herdr')) throw new Error('票级新显式成员需使用非单例 herdr 身份加 --fresh --cwd <本票 worktree>');
   const r = fresh ? resolveBindings(snap.roleConfig, snap.tools, snap.host)[role] : snap.roles[role];
   if (!r) throw new Error(`项目尚未配置 ${role}，用 $herdr-setup 补这一行，或用 --set 指定本轮配置`);
   if (r.enabled === false) throw new Error(`身份 ${role} 本轮未启用，可用 record update --on ${role}`);
@@ -540,7 +559,7 @@ function prepareArgv(snap, r, mode, prompt) {
 
 // ---------- 直接派工 ----------
 
-function dispatchPrompt(snap, { context, role, task, parent, self, cwd, body }) {
+function dispatchPrompt(snap, { context, role, task, parent, self, secretary, replyToRole, cwd, body }) {
   const roleFile = path.join(SKILL_DIR, 'roles', role + '.md');
   const duties = /^[a-z][\w-]*$/.test(role) && fs.existsSync(roleFile)
     ? fs.readFileSync(roleFile, 'utf8').replace(/^#[^\r\n]*\r?\n/, '').trim()
@@ -556,12 +575,43 @@ function dispatchPrompt(snap, { context, role, task, parent, self, cwd, body }) 
   if (fs.existsSync(projectRules)) lines.push(`仅当任务属于该主仓或其 worktree 且宿主尚未加载时读 ${projectRules}。`);
   if (cwd) lines.push(`本任务工作目录：${cwd}`);
   const id = context.startsWith('ctx:') ? context : saveContext(snap);
-  lines.push(`如需再派工，用 ${hms}，沿用 --context ${id}`);
-  if (self) lines.push(`显式再派工加 --parent ${self}`);
-  lines.push(`仅在需要调度且当前上下文缺少命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
+  if (role === 'pm') {
+    const opsFlags = [`--context ${id}`, ...(secretary ? [`--secretary ${secretary}`] : []), ...(self ? [`--reply-to ${self}`] : [])].join(' ');
+    lines.push(
+      `显式面板的开/关运维统一委托秘书队列消费，不直接操作 Herdr 开关窗：用 ${hms} ops spawn / ${hms} ops close，沿用参数：`,
+      opsFlags,
+      `仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…> 或 ${hms} close --direct --op <op:…>。`,
+    );
+    lines.push(`匿名子任务和 1 对 1 即时测试可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）或就地执行；与已开显式面板直接用 ${hms} prompt 点对点通信。`);
+    lines.push(`仅在需要调度命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
+  } else if (role === 'grill') {
+    const baseFlags = [`--context ${id}`, ...(secretary ? [`--secretary ${secretary}`] : [])].join(' ');
+    lines.push(
+      `显式面板的开/关运维统一委托秘书队列消费，不直接操作 Herdr 开关窗：用 ${hms} ops spawn / ${hms} ops close，基础参数：`,
+      baseFlags,
+      `交接唯一 PM 用 --reply-to secretary；开子面板需回传本面板时才附 ${self ? `--reply-to ${self}` : '--reply-to <本面板地址>'}。仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…>。`,
+    );
+    lines.push(`匿名子任务可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）执行。`);
+    lines.push(`仅在需要调度命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
+  } else {
+    lines.push(`匿名子任务和本任务 1 对 1 即时测试可就地或用 ${hms} native / ${hms} run（沿用 --context ${id}）执行；不要自行开关显式面板。`);
+    lines.push(`仅在需要命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
+  }
+  if (role === 'pm') {
+    lines.push('开发期面向用户的业务、技术或行为分歧（如实现与原型/测试冲突），直接在本面板给出已核对事实、选项和推荐向用户提问（启用 $herdr-translator 时经翻译者转译），严禁向秘书发送业务确认请求或普通 prompt。');
+  } else if (role === 'grill' || role === 'prototype') {
+    lines.push('需求与原型决策直接在本面板与用户对齐（启用 $herdr-translator 时经翻译者转译），严禁请秘书代问。');
+  } else if (parent) {
+    lines.push('遇到需要用户拍板的业务或行为分歧，先向业务负责人（通常为 PM）回报，严禁联系秘书代问。');
+  }
   if (parent) {
-    lines.push('执行后直回发起者，状态可填 completed、blocked、failed。',
-      `${hms} notify --to ${parent} --task ${shellQuote(task)} --role ${shellQuote(role)} --status completed --summary '<结果>'`);
+    if (replyToRole === 'secretary') {
+      lines.push('阶段结果需记入台账时运行下列命令（自动静默写入 SQLite，不唤醒秘书），状态可填 completed、blocked、failed：',
+        `${hms} notify --to ${parent} --task ${shellQuote(task)} --role ${shellQuote(role)} --status completed --summary '<结果>'`);
+    } else {
+      lines.push('执行后直回业务负责人，状态可填 completed、blocked、failed：',
+        `${hms} notify --to ${parent} --task ${shellQuote(task)} --role ${shellQuote(role)} --status completed --summary '<结果>'`);
+    }
   } else {
     lines.push('直接返回结果给调用方。');
   }
@@ -925,7 +975,7 @@ function readRecord(file) {
   const header = splitRow(lines[0] ?? '');
   const separator = splitRow(lines[1] ?? '');
   const width = header.length;
-  if (![4, RECORD_COLUMNS.length].includes(width) || header.some((v, i) => v !== RECORD_COLUMNS[i]) ||
+  if (width < 4 || width > RECORD_COLUMNS.length || header.some((v, i) => v !== RECORD_COLUMNS[i]) ||
       separator.length !== width || !separator.every(v => /^:?-{3,}:?$/.test(v)) ||
       lines.slice(2).some(l => !l.trimStart().startsWith('|') || splitRow(l).length !== width)) {
     throw new Error('会话记录格式错误，应为 HMS 的会话表格');
@@ -985,15 +1035,12 @@ function syncIndex(project, id) {
   const render = () => {
     const round = store.getRound(project, id);
     const members = store.roundMembers(project, id);
-    const secretary = round.secretary;
-    const resume = secretary && resumeArgv(secretary.tool, secretary.sessionId);
     const header = [INDEX_TITLE, '', `轮次 \`${id}\``, ''];
-    if (resume) {
-      header.push('秘书恢复命令', '', '\`\`\`sh', `cd ${shellQuote(project)} && ${shellJoin(resume)}`, '\`\`\`', '',
-        `恢复后，把轮次 ID 发给秘书，让它用 \`hms recover --round ${id}\` 接回本轮 worker。`, '');
-    }
-    return { file: round.record, text: [...header, tableHeader,
-      ...members.map(m => makeRow(memberCells(m))), ''].join('\n') };
+    const rows = members.map(m => {
+      const mode = RECORD_EXECUTION[m.carrier] ?? m.executionMode ?? (m.role === 'secretary' ? '显式' : '未核实');
+      return makeRow([...memberCells(m), mode]);
+    });
+    return { file: round.record, text: [...header, tableHeader, ...rows, ''].join('\n') };
   };
   for (;;) {
     const { file, text } = render();
@@ -1016,10 +1063,11 @@ function teamRound(record, snap, mode = 'import', context) {
   const id = store.roundKey(project, record);
   const previous = store.getRound(project, id);
   if (mode === 'import' && previous && (previous.context || !snap)) return { ...previous, project };
-  const members = mode !== 'create' && !previous ? readRecord(record).map(([sessionId, tool, model, effort, identity]) => {
+  const members = mode !== 'create' && !previous ? readRecord(record).map(([sessionId, tool, model, effort, identity, execution]) => {
     const role = /^([a-z][a-z0-9_-]*)(?:（|$)/.exec(identity ?? '')?.[1]
       ?? (sessionId === snap?.host.sessionId ? 'secretary' : undefined);
-    return { ...memberData(role, tool, { sessionId, model, effort }), ...(identity && { identity }) };
+    const executionMode = ['显式', '匿名'].includes(execution) ? execution : undefined;
+    return { ...memberData(role, tool, { sessionId, model, effort }), ...(identity && { identity }), executionMode };
   }) : [];
   const host = snap && memberData('secretary', snap.host.tool, snap.host);
   if (host) members.unshift(host);
@@ -1386,51 +1434,344 @@ function launchPanel(socket, parent, { cwd, name, direction = 'right', startTime
   }
 }
 
-function cmdSpawn(o) {
-  requireHerdr();
-  const role = o._[1];
-  need({ role, ...o }, 'role', 'task', 'prompt', 'context');
-  if (o.place !== undefined && o.place !== 'split') throw new Error('--place 仅支持 split，派工在发起者的标签页分屏');
-  const { snap } = snapshotFrom(o, projectRoot(o));
-  requireDevelopmentApproval(snap, role);
-  if (o.fresh) need(o, 'cwd');
+function isSecretaryIdentity(team, tool, sessionId) {
+  if (!team?.secretary) return false;
+  const expected = sessionKey(team.secretary.tool, team.secretary.sessionId);
+  const actual = sessionKey(tool, sessionId);
+  return Boolean(expected && actual && expected === actual);
+}
+
+function detectActualCaller() {
+  if (!onPath('herdr')) return null;
+  const inherited = inheritedSocket();
+  const threadId = process.env.CODEX_THREAD_ID;
+  const codex = SESSION_UUID_RE.test(threadId ?? '');
+  const ancestors = ancestorPids(process.pid, true);
+  if (inherited && process.env.HERDR_PANE_ID) {
+    const live = herdr(['pane', 'current', '--current'], { socket: inherited, allowFail: true })?.result?.pane;
+    if (live && Number.isFinite(callerDistance(inherited, live.pane_id, ancestors))) {
+      const current = agentInfo(inherited, live.pane_id) ?? live;
+      return { socket: inherited, live: current, sessionId: panelSessionId(inherited, current) };
+    }
+  }
+  const sockets = new Set([inherited, ...herdrSessions().map(s => s.socket_path)].filter(Boolean));
+  const matches = [...sockets].flatMap(socket => agentList(socket).map(live =>
+    ({ socket, live, distance: callerDistance(socket, live.pane_id, ancestors) })))
+    .filter(m => Number.isFinite(m.distance)).sort((a, b) => a.distance - b.distance);
+  if (matches.length && matches[0].distance !== matches[1]?.distance) {
+    const { socket, live } = matches[0];
+    return { socket, live, sessionId: panelSessionId(socket, live) };
+  }
+  if (codex) {
+    try {
+      const visible = findCodexPanel(threadId);
+      if (visible) return visible;
+    } catch { /* 状态栏无法核对时退回保守判断。 */ }
+  }
+  return null;
+}
+
+function panelMatchesWorkerRun(team, socket, live) {
+  if (!team?.project || !live) return null;
+  const runs = store.roundRuns(team.project, team.id);
+  return runs.findLast(r =>
+    r.panel?.socket === socket && r.panel?.pane === live.pane_id &&
+    (!r.panel?.terminal || r.panel.terminal === live.terminal_id) && !r.panel?.closed
+  ) ?? null;
+}
+
+function isCallerRoundSecretary(o, team, caller) {
+  if (!team) return true;
+  if (!team.secretary) return false;
+  const secKey = sessionKey(team.secretary.tool, team.secretary.sessionId);
+  if (!secKey) return false;
+  const actual = detectActualCaller();
+  if (actual) {
+    const envId = actual.live.agent === 'codex' ? process.env.CODEX_THREAD_ID
+      : ['claude', 'claude-code'].includes(actual.live.agent) ? process.env.CLAUDE_SESSION_ID : undefined;
+    const sid = actual.sessionId ?? panelSessionId(actual.socket, actual.live) ?? envId;
+    if (isSecretaryIdentity(team, actual.live.agent, sid)) return true;
+    return false;
+  }
+  if (caller) {
+    if (panelMatchesWorkerRun(team, caller.socket, caller.live)) return false;
+    const liveSid = caller.sessionId ?? panelSessionId(caller.socket, caller.live);
+    if (validSessionId(liveSid)) return isSecretaryIdentity(team, caller.live.agent, liveSid);
+    const envId = caller.live.agent === 'codex' ? process.env.CODEX_THREAD_ID
+      : ['claude', 'claude-code'].includes(caller.live.agent) ? process.env.CLAUDE_SESSION_ID : undefined;
+    if (validSessionId(envId)) return isSecretaryIdentity(team, caller.live.agent, envId);
+    return false;
+  }
+  const envTool = process.env.CLAUDE_SESSION_ID ? 'claude-code' : process.env.CODEX_THREAD_ID ? 'codex' : undefined;
+  const envId = process.env.CLAUDE_SESSION_ID ?? process.env.CODEX_THREAD_ID;
+  if (envTool && validSessionId(envId)) return isSecretaryIdentity(team, envTool, envId);
+  return false;
+}
+
+function assertSecretaryAuthority(o, team, caller, actionLabel, { allowDirect = true } = {}) {
+  if (allowDirect && o.direct === true) return;
+  if (!team || isCallerRoundSecretary(o, team, caller)) return;
+  const opsCmd = actionLabel === '关闭' ? 'hms ops close' : actionLabel === '开面板' ? 'hms ops spawn' : 'hms ops';
+  const directHint = actionLabel === '关闭' ? 'hms close --direct --op <op:…>' : 'hms spawn --direct --op <op:…>';
+  const suffix = allowDirect ? `；请改用 ${opsCmd}（仅在用户明确授权应急时执行顶层 ${directHint}）` : '';
+  throw new Error(`团队模式下显式面板的${actionLabel}由秘书队列统一消费，非秘书面板不得直接执行${suffix}`);
+}
+
+function findLiveSecretaryPanel(team, socketHint, explicitSecretary) {
+  if (explicitSecretary) {
+    const ref = panelRef(explicitSecretary);
+    const socket = ref.socket ?? socketHint ?? inheritedSocket();
+    if (!socket) return null;
+    const live = agentInfo(socket, ref.pane);
+    if (!live) return null;
+    try { checkPanelBinding(socket, ref, live, live.agent_session?.value ?? null); } catch { return null; }
+    if (team && panelMatchesWorkerRun(team, socket, live)) return null;
+    const sid = panelSessionId(socket, live) ?? ref.session ?? null;
+    if (team?.secretary && validSessionId(sid) && !isSecretaryIdentity(team, live.agent, sid)) return null;
+    return { socket, live, sessionId: sid };
+  }
+  if (!team?.secretary) return null;
+  const sockets = new Set([socketHint, inheritedSocket(), ...herdrSessions().map(s => s.socket_path)].filter(Boolean));
+  for (const socket of sockets) {
+    for (const live of agentList(socket)) {
+      const sid = panelSessionId(socket, live);
+      if (isSecretaryIdentity(team, live.agent, sid)) return { socket, live, sessionId: sid };
+    }
+  }
+  return null;
+}
+
+function rebindLivePanelData(team, data, socketHint) {
+  if (!data) return null;
+  if (data.targetRole === 'secretary' || (team && isSecretaryIdentity(team, data.tool, data.sessionId ?? data.session))) {
+    const sec = findLiveSecretaryPanel(team, data.socket ?? socketHint);
+    if (sec) return { ...panelData(sec.socket, sec.live, sec.sessionId), targetRole: 'secretary', role: 'secretary' };
+    return data;
+  }
+  if (data.socket && data.pane) {
+    const live = agentInfo(data.socket, data.pane);
+    if (live && (!data.terminal || live.terminal_id === data.terminal) && (!data.tool || live.agent === data.tool)) {
+      const sid = panelSessionId(data.socket, live) ?? data.sessionId ?? data.session;
+      return { ...data, ...panelData(data.socket, live, sid) };
+    }
+  }
+  const sid = data.sessionId ?? data.session;
+  const targetKey = sessionKey(data.tool, sid);
+  if (!targetKey) return data;
+  const sockets = new Set([data.socket, socketHint, inheritedSocket(), ...herdrSessions().map(s => s.socket_path)].filter(Boolean));
+  const matches = [];
+  for (const socket of sockets) {
+    for (const live of agentList(socket)) {
+      const liveSid = panelSessionId(socket, live);
+      if (sessionKey(live.agent, liveSid) === targetKey) matches.push({ socket, live, sessionId: liveSid });
+    }
+  }
+  if (matches.length === 1) {
+    const { socket, live, sessionId } = matches[0];
+    return { ...data, ...panelData(socket, live, sessionId) };
+  }
+  return data;
+}
+
+function roundContextForPanel(socket, live, ref = {}, o = {}) {
+  const dbDirs = new Set();
+  let team = null;
+  if (ref.project && ref.run) {
+    const run = store.getRun(ref.project, ref.run);
+    if (run) {
+      const round = store.getRound(ref.project, run.round);
+      if (round) team = { ...round, project: ref.project };
+    }
+    dbDirs.add(ref.project);
+  }
+  if (!team && ref.project && ref.round) {
+    const round = store.getRound(ref.project, ref.round);
+    if (round) team = { ...round, project: ref.project };
+    dbDirs.add(ref.project);
+  }
+  if (!team && (o.round || o.context)) {
+    try { team = selectRound(o); } catch { /* 面板可能未绑定该参数。 */ }
+  }
+  if (o.project) dbDirs.add(path.resolve(o.project));
+  const cwdDb = findProjectDbDir(process.cwd());
+  if (cwdDb) dbDirs.add(cwdDb);
+  const paneDb = findProjectDbDir(live?.foreground_cwd || live?.cwd);
+  if (paneDb) dbDirs.add(paneDb);
+
+  let runs = [];
+  let targetIsSecretary = ref.targetRole === 'secretary';
+  const liveSid = live ? panelSessionId(socket, live) : null;
+  for (const dir of dbDirs) {
+    if (live) {
+      const foundRuns = store.activeRunsForPanel(dir, { socket, pane: live.pane_id, terminal: live.terminal_id });
+      if (foundRuns.length) {
+        runs = foundRuns;
+        if (!team) {
+          const r = store.getRound(dir, foundRuns[0].round);
+          if (r) team = { ...r, project: dir };
+        }
+      }
+    }
+    for (const r of store.allRounds(dir)) {
+      if (r.secretary && live && isSecretaryIdentity(r, live.agent, liveSid)) {
+        targetIsSecretary = true;
+        if (!team) {
+          const full = store.getRound(dir, r.id);
+          if (full) team = { ...full, project: dir };
+        }
+        break;
+      }
+    }
+  }
+  if (team && live && !targetIsSecretary && isSecretaryIdentity(team, live.agent, liveSid)) {
+    targetIsSecretary = true;
+  }
+  return { team, runs, targetIsSecretary };
+}
+
+function resolveReplyTarget(o, team, caller, { replyToArg, replyToData, defaultRole } = {}) {
+  const callerIsSec = Boolean(team) && isCallerRoundSecretary(o, team, caller);
+  const callerData = panelData(caller.socket, caller.live, caller.sessionId ?? panelSessionId(caller.socket, caller.live));
+  if (replyToData) {
+    const rebound = rebindLivePanelData(team, replyToData, caller.socket);
+    const isSec = Boolean(team) && (rebound.targetRole === 'secretary' || isSecretaryIdentity(team, rebound.tool, rebound.sessionId ?? rebound.session));
+    return { data: rebound, role: isSec ? 'secretary' : (rebound.role ?? null) };
+  }
+  if (replyToArg === 'secretary') {
+    const sec = callerIsSec ? caller : findLiveSecretaryPanel(team, caller.socket, o.secretary);
+    if (sec) {
+      return {
+        data: panelData(sec.socket, sec.live, sec.sessionId ?? panelSessionId(sec.socket, sec.live)),
+        role: team ? 'secretary' : null,
+      };
+    }
+    return { data: { ...callerData, ...(team ? { targetRole: 'secretary' } : {}) }, role: team ? 'secretary' : null };
+  }
+  if (replyToArg) {
+    const ref = panelRef(replyToArg);
+    const socket = selectedSocket(o, ref) ?? ref.socket ?? caller.socket;
+    const live = panelTarget(socket, ref);
+    const sid = panelSessionId(socket, live) ?? ref.session ?? null;
+    const isSec = Boolean(team) && (ref.targetRole === 'secretary' || isSecretaryIdentity(team, live.agent, sid));
+    const workerRun = !isSec && team ? panelMatchesWorkerRun(team, socket, live) : null;
+    return { data: panelData(socket, live, sid), role: isSec ? 'secretary' : (workerRun?.role ?? null) };
+  }
+  const role = defaultRole ?? (callerIsSec ? 'secretary' : (team ? panelMatchesWorkerRun(team, caller.socket, caller.live)?.role ?? null : null));
+  return { data: callerData, role };
+}
+
+function addressFromPanelData(data, { managed = false, task, pendingMember, tracking, targetRole } = {}) {
+  const binding = {
+    socket: data.socket, pane: data.pane, terminal: data.terminal,
+    session: pendingMember ? undefined : data.session, tool: data.tool,
+    managed, task, pendingMember, ...(targetRole ? { targetRole } : {}), ...tracking,
+  };
+  return saveReference('hms', binding);
+}
+
+function executeSpawn(o, {
+  role, context, snap, team, caller, replyToData, requesterData = null,
+  skipLock = false, existingRun = null, onRunCreated = null,
+} = {}) {
   const startTimeout = Number(o.startTimeout ?? 60000);
   if (!Number.isFinite(startTimeout) || startTimeout < 0) throw new Error('--start-timeout 需要非负毫秒数');
   const record = recordPath(snap);
-  let caller;
   if (role === 'translator') {
-    caller = senderPanel(o);
     const manual = findLiveManualTranslator(caller.socket, caller.live.workspace_id, caller.live.tab_id);
     if (manual) {
       const sessionId = panelSessionId(caller.socket, manual) ?? null;
-      out({
+      return {
         role, task: o.task, run: null, name: manual.name ?? null, pane: manual.pane_id,
         workspace: caller.live.workspace_id, tab: caller.live.tab_id, herdrSocket: caller.socket,
         cwd: manual.foreground_cwd || manual.cwd || process.cwd(), tool: manual.agent,
         model: null, effort: null, record, reused: true, borrowed: true,
-        delivered: true, recorded: false, sessionId,
+        delivered: true, recorded: false, sessionId, context,
         address: panelAddress(caller.socket, manual, false),
         note: '复用同标签页已登记的手动翻译者面板（借用面板，HMS 不自动关闭）',
-      });
-      return;
+      };
     }
   }
   const launch = launchSnapshot(snap, role, o);
   const r = roleOf(launch, role, 'herdr', o.fresh);
-  const { socket, live: parent, sessionId: senderId } = caller ?? senderPanel(o);
+  const { socket, live: parent, sessionId: senderId } = caller;
   const singleton = !o.fresh && singletonRole(snap.mode, role);
   const name = singleton ? singletonName(snap.roundId, role, r) : (o.name ?? `hms-${crypto.randomUUID().slice(0, 8)}`);
   if (!NAME_RE.test(name)) throw new Error('面板名须匹配 [a-z][a-z0-9_-]{0,31}');
 
   // 索引会原子替换，单例锁使用稳定的目录。
   const lock = record ? path.dirname(record) : snap.project;
-  if (singleton) {
+  if (singleton && !skipLock) {
     if (record) fs.mkdirSync(lock, { recursive: true });
-    if (lockPanelCommands(lock)) return;
+    if (lockPanelCommands(lock)) return null;
+  }
+
+  const replyTarget = resolveReplyTarget(o, team, caller, { replyToArg: o.replyTo, replyToData });
+  const secPanel = team
+    ? (isCallerRoundSecretary(o, team, caller) ? caller : findLiveSecretaryPanel(team, socket, o.secretary))
+    : null;
+  const secretaryAddress = secPanel && team
+    ? panelAddress(secPanel.socket, secPanel.live, false, undefined, undefined, {
+      project: team.project, round: team.id, targetRole: 'secretary',
+    })
+    : undefined;
+
+  // 队列幂等重试：若先前已为该请求创建过 run 且面板仍在，优先补登/补发而非重开面板。
+  if (existingRun && existingRun.panel?.pane && !existingRun.panel.closed) {
+    const existingSocket = existingRun.panel.socket ?? socket;
+    const liveExisting = agentInfo(existingSocket, existingRun.panel.pane);
+    if (liveExisting && (!existingRun.panel.terminal || liveExisting.terminal_id === existingRun.panel.terminal)) {
+      const tracking = { run: existingRun.id, project: team.project };
+      const pending = { file: record, role, tool: r.tool };
+      let sessionId = existingRun.sessionId ?? panelSessionId(existingSocket, liveExisting);
+      let recorded = memberRecorded(team, sessionId, liveExisting.agent);
+      let delivered = existingRun.startup === 'started';
+      let agent = liveExisting;
+      let retryPrompt;
+      if (!delivered) {
+        const parentAddress = addressFromPanelData(replyTarget.data, {
+          task: o.task, tracking, targetRole: replyTarget.role === 'secretary' ? 'secretary' : undefined,
+        });
+        const address = panelAddress(existingSocket, { ...agent, agent_session: undefined }, true, undefined, undefined, tracking);
+        retryPrompt = dispatchPrompt(snap, {
+          context, role, task: o.task, parent: parentAddress, self: address,
+          secretary: secretaryAddress, replyToRole: replyTarget.role, cwd: existingRun.cwd, body: o.prompt,
+        });
+        delivered = submitPanelPrompt(existingSocket, agent, retryPrompt, !recorded);
+        if (delivered) ({ agent, sessionId } = afterFirstPrompt(existingSocket, agent, !recorded));
+      } else if (!recorded) {
+        ({ agent, sessionId } = afterFirstPrompt(existingSocket, agent, true));
+      }
+      if (delivered) {
+        if (!recorded) {
+          const member = memberData(role, r.tool, agentMetadata(agent, sessionId));
+          recorded = saveMember(team, member, existingRun, {
+            startup: 'started', sessionId: member?.sessionId, actualTool: member?.tool,
+            panel: panelData(existingSocket, agent, member?.sessionId), error: null,
+          });
+        } else if (existingRun.startup !== 'started') {
+          store.updateRun(team.project, existingRun, {
+            startup: 'started', sessionId: existingRun.sessionId ?? sessionId,
+            actualTool: existingRun.actualTool ?? agent.agent,
+            panel: panelData(existingSocket, agent, existingRun.sessionId ?? sessionId), error: null,
+          });
+        }
+      }
+      const address = panelAddress(existingSocket, agent, true, undefined,
+        recorded && delivered ? undefined : pending, tracking);
+      return {
+        role, task: o.task, run: existingRun.id, name: agent.name ?? existingRun.config?.name ?? name,
+        pane: agent.pane_id, workspace: agent.workspace_id, tab: agent.tab_id,
+        herdrSocket: existingSocket, cwd: existingRun.cwd, tool: r.tool, model: r.model, effort: r.effort,
+        record, reused: true, recoveredRun: true, delivered, recorded,
+        ...(delivered ? {} : { prompt: retryPrompt, note: '面板等待交互，处理后可重试该队列请求或用 prompt 补发' }),
+        ...(delivered && !recorded ? { note: '首条任务已开始，待核实原生会话 ID 后用 record add --run 补登' } : {}),
+        context, address, sessionId: sessionId ?? null,
+      };
+    }
   }
 
   const formerPanels = new Set(snap.previousPanels?.[role] ?? []);
-  if (role === 'pm') for (const name of snap.previousPanels?.frontend ?? []) formerPanels.add(name);
+  if (role === 'pm') for (const prev of snap.previousPanels?.frontend ?? []) formerPanels.add(prev);
   for (const former of formerPanels) {
     const old = former !== name && agentInfo(socket, former);
     if (old) throw new Error(`旧面板 ${old.pane_id} 仍在使用，交接后用 close ${panelAddress(socket, old, true)} 再启用新配置`);
@@ -1446,28 +1787,36 @@ function cmdSpawn(o) {
     throw new Error(`面板仍在 ${actualCwd || '未知目录'}。本票新实现者用 spawn --fresh --cwd；普通面板请先完成交接再重开`);
   }
   const cwd = reused ? actualCwd : path.resolve(o.cwd ?? process.cwd());
-  const team = loadTeam(snap, record, o.context);
   const run = team && store.startRun(team.project, team.id, {
     task: o.task, role, tool: r.tool, carrier: 'herdr', cwd: cwd ?? process.cwd(), prompt: o.prompt,
     config: { model: r.model, effort: r.effort, name },
     parent: panelData(socket, parent, senderId ?? panelSessionId(socket, parent)),
+    replyTo: replyTarget.data,
+    requester: requesterData,
   });
+  if (run) onRunCreated?.(run);
   const tracking = run && { run: run.id, project: team.project };
-  const parentAddress = panelAddress(socket, parent, false, o.task, undefined, tracking);
+  const parentAddress = addressFromPanelData(replyTarget.data, {
+    task: o.task, tracking, targetRole: replyTarget.role === 'secretary' ? 'secretary' : undefined,
+  });
   if (!reused) {
     try {
       const { command } = prepareArgv(launch, r, 'interactive');
       agent = launchPanel(socket, parent, { cwd, name, direction: o.direction, startTimeout, command, tool: r.tool, tracking,
         placed: run && (created => store.updateRun(team.project, run, { panel: panelData(socket, created) })) });
     } catch (err) {
-      if (run) store.updateRun(team.project, run, { startup: 'failed', error: err.message });
+      if (run) {
+        store.updateRun(team.project, run, { startup: 'failed', error: err.message });
+        err.run = run.id;
+      }
       throw err;
     }
   }
 
   const pane = agent.pane_id;
   const report = { role, task: o.task, run: run?.id, name, pane, workspace: parent.workspace_id, tab: parent.tab_id,
-    herdrSocket: socket, cwd, tool: r.tool, model: r.model, effort: r.effort, record, reused };
+    herdrSocket: socket, cwd, tool: r.tool, model: r.model, effort: r.effort, record, reused, context,
+    replyTo: replyTarget.data.pane };
   let sessionId = reused && team ? panelSessionId(socket, agent) : reportedSessionId(agent);
   let recorded = team ? memberRecorded(team, reused ? sessionId : undefined, agent.agent) : undefined;
   const confirmStart = Boolean(team && !recorded);
@@ -1477,13 +1826,18 @@ function cmdSpawn(o) {
   if (run) store.updateRun(team.project, run, { panel: panelData(socket, agent, recorded ? sessionId : undefined) });
   try {
     const address = panelAddress(socket, reused ? agent : { ...agent, agent_session: undefined }, true, undefined, undefined, tracking);
-    const prompt = dispatchPrompt(snap, { context: o.context, role, task: o.task, parent: parentAddress, self: address, cwd, body: o.prompt });
+    const prompt = dispatchPrompt(snap, {
+      context, role, task: o.task, parent: parentAddress, self: address,
+      secretary: secretaryAddress, replyToRole: replyTarget.role, cwd, body: o.prompt,
+    });
     report.delivered = submitPanelPrompt(socket, agent, prompt, confirmStart);
     if (report.delivered && (confirmStart || !reused)) ({ agent, sessionId } = afterFirstPrompt(socket, agent, confirmStart));
     if (!report.delivered) report.prompt = prompt;
   } catch (err) {
     if (run) store.updateRun(team.project, run, { startup: 'unconfirmed', error: err.message });
-    throw new Error(`${err.message}。面板 ${pane} 的管理地址 ${managementAddress()}`);
+    const wrapped = new Error(`${err.message}。面板 ${pane} 的管理地址 ${managementAddress()}`);
+    if (run) wrapped.run = run.id;
+    throw wrapped;
   }
   if (!report.delivered) {
     if (run) store.updateRun(team.project, run, { startup: 'blocked' });
@@ -1503,7 +1857,56 @@ function cmdSpawn(o) {
       source: 'hms', round: team?.id ?? null, run: run?.id ?? null, registeredAt: nowIso(),
     }, { replace: true, livePanes: sameTab });
   }
-  out({ ...report, address: managementAddress(), sessionId: sessionId ?? null, recorded });
+  return { ...report, address: managementAddress(), sessionId: sessionId ?? null, recorded };
+}
+
+function cmdSpawn(o) {
+  requireHerdr();
+  const role = o._[1];
+  need({ role, ...o }, 'role', 'task', 'prompt', 'context');
+  if (o.place !== undefined && o.place !== 'split') throw new Error('--place 仅支持 split，派工在发起者的标签页分屏');
+  const { snap } = snapshotFrom(o, projectRoot(o));
+  requireDevelopmentApproval(snap, role);
+  if (o.fresh) need(o, 'cwd');
+  const record = recordPath(snap);
+  const caller = senderPanel(o);
+  const team = loadTeam(snap, record, o.context);
+  assertSecretaryAuthority(o, team, caller, '开面板');
+  let linkedOp = null;
+  if (o.op && team) {
+    const found = store.getOp(team.project, o.op);
+    if (!found || found.round !== team.id || found.action !== 'spawn') throw new Error(`队列请求 ${o.op} 不存在或与本轮 spawn 不符`);
+    if (found.status === 'completed') return out({ ...found.result, op: found.id, reusedOp: true });
+    linkedOp = store.claimOp(team.project, found.id, { retry: true });
+    if (!linkedOp) throw new Error(`队列请求 ${o.op} 正在处理中或不可认领`);
+  }
+  const existingRun = linkedOp?.linkedRunId ? store.getRun(team.project, linkedOp.linkedRunId) : null;
+  try {
+    const result = executeSpawn(o, {
+      role, context: o.context, snap, team, caller, existingRun,
+      onRunCreated: linkedOp ? run => store.updateOp(team.project, linkedOp.id, { linkedRunId: run.id }) : null,
+    });
+    if (!result) return;
+    if (linkedOp) {
+      const ok = Boolean(result.delivered && (result.recorded !== false || result.borrowed));
+      store.updateOp(team.project, linkedOp.id, {
+        status: ok ? 'completed' : 'failed',
+        linkedRunId: result.run ?? linkedOp.linkedRunId ?? null,
+        result,
+        error: ok ? null : (result.note || '未完成投递或登记'),
+      });
+    }
+    out(linkedOp ? { ...result, op: linkedOp.id } : result);
+  } catch (err) {
+    if (linkedOp) {
+      store.updateOp(team.project, linkedOp.id, {
+        status: 'failed',
+        linkedRunId: err.run ?? linkedOp.linkedRunId ?? null,
+        error: err.message,
+      });
+    }
+    throw err;
+  }
 }
 
 function cmdPrompt(o) {
@@ -1513,15 +1916,19 @@ function cmdPrompt(o) {
   const ref = panelRef(target);
   const socket = targetSocket(o, ref);
   const live = panelTarget(socket, ref);
+  const panelCtx = roundContextForPanel(socket, live, ref, o);
   const pending = ref.pendingMember;
   let team, run, already;
   if (pending) {
     if (!ref.managed || !ref.socket || !ref.terminal) throw new Error('补发需要派工返回的面板地址');
     need(pending, 'file', 'role', 'tool');
     team = teamRound(standaloneRecord(pending.file));
+    assertSecretaryAuthority(o, team, detectActualCaller(), '启动补发');
     run = ref.run && store.getRun(team.project, ref.run);
     if (run && run.round !== team.id) throw new Error('补发地址与执行记录不符');
     already = memberRecorded(team, panelSessionId(socket, live), live.agent);
+  } else if (panelCtx.targetIsSecretary && panelCtx.team && !isCallerRoundSecretary(o, panelCtx.team, null)) {
+    throw new Error('禁止非秘书成员向秘书发送普通 prompt（开发/业务确认请在当前面板或经 PM 直接向用户提问；需要开/关显式面板请使用 hms ops spawn / hms ops close）');
   }
   const confirmStart = Boolean(pending && !already);
   if (!submitPanelPrompt(socket, live, o.prompt, confirmStart)) throw new Error(`${live.pane_id} 正在等待交互`);
@@ -1609,9 +2016,24 @@ function cmdNotify(o) {
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('--wait-ms 需要非负毫秒数');
   const run = ref.run && store.getRun(ref.project, ref.run);
   if (ref.run && (!run || run.task !== o.task || run.role !== o.role)) throw new Error('回报与派工登记的任务或身份不符');
-  const target = run?.parent ? { ...ref, ...run.parent, session: run.parent.session } : ref;
+  const team = run && store.getRound(ref.project, run.round);
+  const owner = run?.replyTo ?? run?.parent;
+  const ownerSession = owner?.sessionId ?? owner?.session;
+  const targetIsSecretary = o.silent === true ||
+    Boolean(run && (ref.targetRole === 'secretary' || owner?.targetRole === 'secretary' ||
+      (team && owner && isSecretaryIdentity(team, owner.tool, ownerSession))));
+  if (targetIsSecretary) {
+    const report = run && store.recordReport(ref.project, run.id, { ...o, deliveryMode: 'silent' });
+    out({
+      delivered: false, silent: true, recorded: Boolean(report),
+      to: owner?.pane ?? ref.pane, task: o.task, report: report?.id ?? null,
+      note: '目标为秘书，回报已静默写入台账，不唤醒秘书',
+    });
+    return;
+  }
+  const target = owner ? { ...ref, ...owner, session: owner.session } : ref;
   const selected = o.herdrSession && selectedSocket(o, target);
-  const report = run && store.recordReport(ref.project, run.id, o);
+  const report = run && store.recordReport(ref.project, run.id, { ...o, deliveryMode: 'push' });
   if (report?.deliveredAt) return out({ delivered: true, report: report.id, task: o.task, reused: true });
   requireHerdr();
   const socket = selected || targetSocket(o, target);
@@ -1619,9 +2041,9 @@ function cmdNotify(o) {
   const deadline = Date.now() + Math.min(waitMs, 60000);
   for (;;) {
     const live = panelTarget(socket, target);
-    if (run?.parent?.sessionId) {
+    if (owner?.sessionId) {
       const id = panelSessionId(socket, live);
-      if (id && id !== run.parent.sessionId) throw new Error('发起者的原生会话已变更，回报留在 SQLite');
+      if (id && id !== owner.sessionId) throw new Error('业务负责人的原生会话已变更，回报留在 SQLite');
     }
     if (live.agent_status !== 'blocked') {
       try {
@@ -1630,26 +2052,42 @@ function cmdNotify(o) {
         out({ delivered: true, to: live.pane_id, task: o.task, report: report?.id });
         return;
       } catch (err) {
-        if (err.code === 'ETIMEDOUT') throw new Error('Herdr 提交回执超时，先核对发起者是否已收到本任务结果');
+        if (err.code === 'ETIMEDOUT') throw new Error('Herdr 提交回执超时，先核对业务负责人是否已收到本任务结果');
         if (err.code !== 'agent_blocked' && !err.message.includes('agent_blocked')) {
           throw new Error(`回报未送达：${err.message}`);
         }
       }
     }
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error(`发起者面板仍在等待交互，回报未送达。保留本面板和任务 ${o.task} 的结果，稍后重发`);
+    if (remaining <= 0) throw new Error(`业务负责人面板仍在等待交互，回报未送达。保留本面板和任务 ${o.task} 的结果，稍后重发`);
     sleep(Math.min(1000, remaining));
   }
 }
 
-function cmdClose(o) {
+function executeClose(o, { target, expectedRun = null, expectedTask = null, checkAuthority = true } = {}) {
   requireHerdr();
-  const target = o._[1];
-  need({ target }, 'target');
   const ref = panelRef(target);
   const socket = targetSocket(o, ref);
   let live = panelTarget(socket, ref, { allowShell: true });
+  const panelCtx = roundContextForPanel(socket, live, ref, o);
+  if (checkAuthority && panelCtx.team) {
+    assertSecretaryAuthority(o, panelCtx.team, detectActualCaller(), '关闭');
+  }
   if (ref.managed !== true && !o.takeover) throw new Error('借用面板保留；已明确移交管理时可用 --takeover');
+  const project = ref.project ?? panelCtx.team?.project;
+  if (project && (expectedRun || expectedTask) && !o.force) {
+    const activeRuns = store.activeRunsForPanel(project, { socket, pane: live.pane_id, terminal: live.terminal_id });
+    if (expectedRun) {
+      const targetRun = store.getRun(project, expectedRun);
+      const newer = targetRun && activeRuns.find(r => r.seq > targetRun.seq && !['completed', 'failed'].includes(r.status));
+      if (newer) throw new Error(`面板 ${live.pane_id} 已开始更新的任务 ${newer.task}（${newer.id}），取消延迟关闭；如确需关闭请加 --force`);
+    } else if (expectedTask) {
+      const latestActive = activeRuns.find(r => !['completed', 'failed'].includes(r.status));
+      if (latestActive && latestActive.task !== expectedTask) {
+        throw new Error(`面板 ${live.pane_id} 当前运行任务为 ${latestActive.task}，与请求关闭的 ${expectedTask} 不符`);
+      }
+    }
+  }
   if (live.agent_status === 'working' && !o.force) {
     herdr(['agent', 'wait', live.pane_id, '--until', 'idle', '--until', 'done', '--until', 'blocked', '--timeout', '60000'], { socket, allowFail: true });
     live = panelTarget(socket, ref, { allowShell: true });
@@ -1659,8 +2097,461 @@ function cmdClose(o) {
   if (live.workspace_id && live.tab_id) {
     clearTabTranslator(socket, live.workspace_id, live.tab_id, { pane: live.pane_id, terminal: live.terminal_id });
   }
-  if (ref.project) store.closePanel(ref.project, panelData(socket, live));
-  out({ closed: live.pane_id });
+  if (project) store.closePanel(project, panelData(socket, live));
+  return { closed: live.pane_id };
+}
+
+function cmdClose(o) {
+  const target = o._[1];
+  need({ target }, 'target');
+  const ref = panelRef(target);
+  const result = executeClose(o, { target, checkAuthority: true });
+  if (o.op) {
+    const project = ref.project ?? projectRoot(o);
+    const found = store.getOp(project, o.op);
+    if (found && found.action === 'close' && found.status !== 'completed') {
+      store.updateOp(project, found.id, { status: 'completed', result, error: null });
+      return out({ ...result, op: found.id });
+    }
+  }
+  out(result);
+}
+
+// ---------- 秘书面板运维消息队列 ----------
+
+function applyConfigDeltaToRound(team, delta) {
+  const latest = store.getRound(team.project, team.id);
+  const currentCtx = latest.context;
+  const baseCtx = delta.baseContext;
+  const touched = new Set([
+    ...overriddenRoles(delta.set ?? []),
+    ...(delta.on ?? []).map(currentRole),
+    ...(delta.off ?? []).map(currentRole),
+  ]);
+  if (baseCtx && currentCtx && baseCtx !== currentCtx) {
+    const baseSnap = snapshotFrom({ context: baseCtx, set: [] }, team.project).snap;
+    const curSnap = snapshotFrom({ context: currentCtx, set: [] }, team.project).snap;
+    const conflicts = [...touched].filter(n =>
+      !isDeepStrictEqual(baseSnap.roles[n] ?? baseSnap.roleConfig[n], curSnap.roles[n] ?? curSnap.roleConfig[n]) ||
+      baseSnap.required.includes(n) !== curSnap.required.includes(n));
+    if (conflicts.length) {
+      throw new Error(`排队期间以下身份配置已冲突变更（${conflicts.join('、')}），请基于最新 context ${currentCtx} 重新核对`);
+    }
+  }
+  const updateOpts = {
+    _: ['record', 'update'],
+    context: currentCtx ?? baseCtx,
+    set: delta.set ?? [],
+    on: (delta.on ?? []).join(','),
+    off: (delta.off ?? []).join(','),
+    confirmed: delta.confirmed,
+    project: team.project,
+  };
+  const { snap: initial, changed, promote } = snapshotFrom(updateOpts, team.project);
+  if (initial.mode === 'complex' && initial.confirmed && changed?.length && !delta.confirmed) {
+    throw new Error('排队配置变更缺少 --confirmed 用户确认答复');
+  }
+  const snap = delta.confirmed ? confirmSnap(initial, delta.confirmed) : initial;
+  const title = sanitizeTitle(snap.title ?? '团队');
+  const existing = snap.mode === 'complex' && !promote ? snap.record : null;
+  const reference = roundReference(snap, title, existing ? recordPath(snap, existing) : null);
+  return reference.context;
+}
+
+function notifyOpsWake(team, ops, requester, action, explicitSecretary) {
+  const pending = ops.filter(op => op.status === 'pending');
+  if (!pending.length) return { notified: false, reason: 'no_pending_ops' };
+  const sec = findLiveSecretaryPanel(team, requester?.socket, explicitSecretary);
+  if (!sec) return { notified: false, reason: 'secretary_offline' };
+  if (sec.live.agent_status === 'blocked') return { notified: false, reason: 'secretary_blocked', secretaryPane: sec.live.pane_id };
+  const from = `${requester?.role ?? requester?.tool ?? 'member'}(${requester?.pane ?? 'unknown'})`;
+  const line = `HMS_OPS round=${team.id} action=${action} count=${pending.length} ops=${pending.map(x => x.id).join(',')} from=${from} — 执行：node ${shellQuote(HMS)} ops drain --round ${team.id} --project ${shellQuote(team.project)}`;
+  try {
+    herdr(['agent', 'prompt', sec.live.pane_id, line], { socket: sec.socket, timeout: 5000 });
+    return { notified: true, secretaryPane: sec.live.pane_id };
+  } catch (err) {
+    return { notified: false, reason: err.code || err.message, secretaryPane: sec.live.pane_id };
+  }
+}
+
+function sendOpsReceipts(team, executed, latestContext) {
+  const groups = new Map();
+  for (const item of executed) {
+    const req = item.requester;
+    if (!req?.socket || !req?.pane) continue;
+    if (isSecretaryIdentity(team, req.tool, req.sessionId ?? req.session)) continue;
+    const key = `${req.socket}\0${req.pane}\0${req.terminal ?? ''}`;
+    const list = groups.get(key) ?? { req, items: [] };
+    list.items.push({
+      op: item.op, action: item.action, status: item.status,
+      ...(item.result ? {
+        role: item.result.role, task: item.result.task, pane: item.result.pane,
+        address: item.result.address, run: item.result.run, closed: item.result.closed,
+        delivered: item.result.delivered, recorded: item.result.recorded, note: item.result.note,
+      } : {}),
+      ...(item.error ? { error: item.error } : {}),
+    });
+    groups.set(key, list);
+  }
+  const receipts = [];
+  for (const { req, items } of groups.values()) {
+    const text = `HMS_OPS_RESULT round=${team.id} context=${latestContext} items=${JSON.stringify(items)}`;
+    try {
+      const live = panelTarget(req.socket, { bound: true, pane: req.pane, terminal: req.terminal, tool: req.tool });
+      if (live.agent_status === 'blocked') {
+        receipts.push({ to: req.pane, delivered: false, reason: 'requester_blocked' });
+        continue;
+      }
+      herdr(['agent', 'prompt', live.pane_id, text], { socket: req.socket, timeout: 5000 });
+      receipts.push({ to: live.pane_id, delivered: true, count: items.length });
+    } catch (err) {
+      receipts.push({ to: req.pane, delivered: false, reason: err.message });
+    }
+  }
+  return receipts;
+}
+
+function cmdOpsSpawn(o) {
+  requireHerdr();
+  need(o, 'context');
+  const { snap } = snapshotFrom({ context: o.context, set: [] }, projectRoot(o));
+  const record = recordPath(snap);
+  const team = loadTeam(snap, record, o.context);
+  if (!team) throw new Error('hms ops 仅适用于团队模式（需要 SQLite 台账）');
+  const caller = senderPanel(o);
+  const callerRun = panelMatchesWorkerRun(team, caller.socket, caller.live);
+  const callerIsSec = isCallerRoundSecretary(o, team, caller);
+  const requesterData = {
+    ...panelData(caller.socket, caller.live, caller.sessionId ?? panelSessionId(caller.socket, caller.live)),
+    role: callerIsSec ? 'secretary' : (callerRun?.role ?? null),
+  };
+
+  let rawItems;
+  let sharedDelta = null;
+  if (o.batch || o.items) {
+    const rawText = o.items ?? readStdinText();
+    if (!rawText.trim()) throw new Error('批量入队需要 --items JSON 或标准输入 JSON');
+    let parsed;
+    try { parsed = JSON.parse(rawText); } catch (e) { throw new Error(`批量 JSON 解析失败：${e.message}`); }
+    if (Array.isArray(parsed)) rawItems = parsed;
+    else if (parsed && Array.isArray(parsed.items)) {
+      rawItems = parsed.items;
+      if (parsed.set || parsed.on || parsed.off || parsed.confirmed) {
+        sharedDelta = {
+          baseContext: o.context,
+          set: parsed.set ?? [],
+          on: Array.isArray(parsed.on) ? parsed.on : roleList(parsed.on),
+          off: Array.isArray(parsed.off) ? parsed.off : roleList(parsed.off),
+          confirmed: parsed.confirmed ?? o.confirmed,
+        };
+      }
+    } else throw new Error('批量入队需要任务数组或包含 items 数组的对象');
+    if (!rawItems.length) throw new Error('批量入队任务列表不能为空');
+  } else {
+    const role = o._[2];
+    const prompt = o.prompt ?? readStdinText();
+    need({ role, task: o.task, prompt }, 'role', 'task', 'prompt');
+    rawItems = [{
+      role, task: o.task, prompt,
+      cwd: o.cwd, fresh: Boolean(o.fresh), name: o.name, direction: o.direction,
+      routeFrom: o.routeFrom, replyTo: o.replyTo, requestId: o.requestId,
+    }];
+  }
+
+  const cliHasDelta = Boolean(o.set.length || o.on || o.off);
+  const delta = cliHasDelta ? {
+    baseContext: o.context,
+    set: [...(sharedDelta?.set ?? []), ...o.set],
+    on: [...new Set([...(sharedDelta?.on ?? []), ...roleList(o.on)])],
+    off: [...new Set([...(sharedDelta?.off ?? []), ...roleList(o.off)])],
+    confirmed: o.confirmed ?? sharedDelta?.confirmed,
+  } : sharedDelta;
+
+  // 入队前先校验配置差量与身份合法性，避免坏请求进入队列后才暴露。
+  let previewSnap = snap;
+  if (delta) {
+    const previewOpts = {
+      _: ['record', 'update'], context: o.context, set: delta.set ?? [],
+      on: (delta.on ?? []).join(','), off: (delta.off ?? []).join(','), confirmed: delta.confirmed,
+      project: team.project,
+    };
+    const { snap: nextSnap, changed } = snapshotFrom(previewOpts, team.project);
+    if (nextSnap.mode === 'complex' && nextSnap.confirmed && changed?.length && !delta.confirmed) {
+      throw new Error('入队携带配置变更时必须附带 --confirmed 记录用户确认答复');
+    }
+    previewSnap = delta.confirmed ? confirmSnap(nextSnap, delta.confirmed) : nextSnap;
+  }
+
+  const preparedOps = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    const legacyPrototype = item.role === 'wayfinder' && item.routeFrom !== undefined;
+    const role = legacyPrototype ? 'prototype' : currentRole(item.role);
+    need({ role, task: item.task, prompt: item.prompt }, 'role', 'task', 'prompt');
+    if (item.fresh && !item.cwd) throw new Error(`任务 ${item.task} 使用 fresh 时必须提供 cwd`);
+    requireDevelopmentApproval(previewSnap, role);
+    if (role !== 'translator') {
+      const launch = launchSnapshot(previewSnap, role, { routeFrom: item.routeFrom, fresh: item.fresh, legacyPrototype });
+      roleOf(launch, role, 'herdr', item.fresh);
+    }
+    const cwd = path.resolve(item.cwd ?? o.cwd ?? process.cwd());
+    const explicitReply = item.replyTo ?? o.replyTo;
+    const defaultReplyArg = explicitReply ?? ((role === 'pm' || role === 'translator') ? 'secretary' : undefined);
+    const replyTarget = resolveReplyTarget(o, team, caller, { replyToArg: defaultReplyArg });
+    const reqId = item.requestId ?? (o.requestId ? (rawItems.length === 1 ? o.requestId : `${o.requestId}:${i}`) : null);
+    preparedOps.push({
+      requestId: reqId,
+      action: 'spawn',
+      requester: requesterData,
+      replyTo: { ...replyTarget.data, targetRole: replyTarget.role === 'secretary' ? 'secretary' : undefined, role: replyTarget.role },
+      payload: {
+        role, task: item.task, prompt: item.prompt, cwd,
+        fresh: Boolean(item.fresh), name: item.name, direction: item.direction,
+        routeFrom: item.routeFrom, legacyPrototype,
+        baseContext: o.context,
+        ...(i === 0 && delta ? { configDelta: delta } : {}),
+      },
+    });
+  }
+  const queued = store.enqueueOps(team.project, team.id, preparedOps);
+
+  const wake = notifyOpsWake(team, queued, requesterData, 'spawn', o.secretary);
+  out({
+    round: team.id, action: 'spawn', count: queued.length,
+    ops: queued.map(x => ({ op: x.id, requestId: x.requestId, role: x.payload.role, task: x.payload.task, status: x.status, deduped: x.deduped })),
+    notifiedSecretary: wake.notified,
+    ...(wake.secretaryPane ? { secretaryPane: wake.secretaryPane } : {}),
+    ...(!wake.notified && wake.reason !== 'no_pending_ops' ? {
+      note: '秘书面板暂不可用或等待交互，请求已留在队列；请提示用户处理秘书，或取得用户明确授权后执行顶层 hms spawn --direct --op <op:…> 应急',
+      reason: wake.reason,
+    } : {}),
+  });
+}
+
+function cmdOpsClose(o) {
+  requireHerdr();
+  const targets = o._.slice(2);
+  if (!targets.length) throw new Error('用法：hms ops close <面板地址...> [--round R | --context C] [--force] [--takeover]');
+  const caller = senderPanel(o);
+  let team = null;
+  if (o.round || o.context) {
+    team = selectRound(o);
+  }
+  // 若按相同 requestId 重提且已有完整登记记录，直接幂等返回（即使面板已关闭）。
+  if (o.requestId && team) {
+    const reqIds = targets.map((_, i) => (targets.length === 1 ? o.requestId : `${o.requestId}:${i}`));
+    const existing = reqIds.map(id => store.getOpByRequestId(team.project, team.id, id));
+    if (existing.every(Boolean)) {
+      const callerRun = panelMatchesWorkerRun(team, caller.socket, caller.live);
+      const callerIsSec = isCallerRoundSecretary(o, team, caller);
+      const requesterData = {
+        ...panelData(caller.socket, caller.live, caller.sessionId ?? panelSessionId(caller.socket, caller.live)),
+        role: callerIsSec ? 'secretary' : (callerRun?.role ?? null),
+      };
+      const wake = notifyOpsWake(team, existing, requesterData, 'close', o.secretary);
+      out({
+        round: team.id, action: 'close', count: existing.length,
+        ops: existing.map(x => ({ op: x.id, requestId: x.requestId, pane: x.payload.pane, status: x.status, deduped: true })),
+        notifiedSecretary: wake.notified,
+        ...(wake.secretaryPane ? { secretaryPane: wake.secretaryPane } : {}),
+      });
+      return;
+    }
+  }
+
+  const resolvedTargets = [];
+  for (let i = 0; i < targets.length; i++) {
+    const rawTarget = targets[i];
+    const ref = panelRef(rawTarget);
+    const socket = targetSocket(o, ref);
+    const live = panelTarget(socket, ref, { allowShell: true });
+    const ctxInfo = roundContextForPanel(socket, live, ref, o);
+    if (!team) team = ctxInfo.team;
+    if (!team) throw new Error('无法确认所属团队轮次，请传 --round 或 --context，或使用带轮次追踪的面板地址');
+    if (ctxInfo.team && ctxInfo.team.id !== team.id) {
+      throw new Error(`面板 ${live.pane_id} 属于轮次 ${ctxInfo.team.id}，与当前轮次 ${team.id} 不一致`);
+    }
+    if (ref.managed !== true && !o.takeover) throw new Error(`借用面板 ${live.pane_id} 保留；已明确移交管理时可用 --takeover`);
+    const boundAddress = rawTarget.startsWith('hms:')
+      ? rawTarget
+      : panelAddress(socket, live, false, undefined, undefined, { project: team.project, round: team.id });
+    const activeForTarget = ctxInfo.runs.filter(r => r.round === team.id);
+    const expectedRun = ref.run ?? activeForTarget[0]?.id ?? null;
+    const reqId = o.requestId ? (targets.length === 1 ? o.requestId : `${o.requestId}:${i}`) : null;
+    resolvedTargets.push({ reqId, boundAddress, pane: live.pane_id, expectedRun, expectedTask: o.task ?? ref.task ?? null });
+  }
+
+  const callerRun = panelMatchesWorkerRun(team, caller.socket, caller.live);
+  const callerIsSec = isCallerRoundSecretary(o, team, caller);
+  const requesterData = {
+    ...panelData(caller.socket, caller.live, caller.sessionId ?? panelSessionId(caller.socket, caller.live)),
+    role: callerIsSec ? 'secretary' : (callerRun?.role ?? null),
+  };
+
+  const queued = store.enqueueOps(team.project, team.id, resolvedTargets.map(item => ({
+    requestId: item.reqId,
+    action: 'close',
+    requester: requesterData,
+    payload: {
+      target: item.boundAddress,
+      pane: item.pane,
+      expectedRun: item.expectedRun,
+      expectedTask: item.expectedTask,
+      force: Boolean(o.force),
+      takeover: Boolean(o.takeover),
+    },
+  })));
+
+  const wake = notifyOpsWake(team, queued, requesterData, 'close', o.secretary);
+  out({
+    round: team.id, action: 'close', count: queued.length,
+    ops: queued.map(x => ({ op: x.id, requestId: x.requestId, pane: x.payload.pane, status: x.status, deduped: x.deduped })),
+    notifiedSecretary: wake.notified,
+    ...(wake.secretaryPane ? { secretaryPane: wake.secretaryPane } : {}),
+    ...(!wake.notified && wake.reason !== 'no_pending_ops' ? {
+      note: '秘书面板暂不可用或等待交互，关闭请求已留在队列；请提示用户处理秘书，或取得用户明确授权后执行顶层 hms close --direct --op <op:…> 应急',
+      reason: wake.reason,
+    } : {}),
+  });
+}
+
+function cmdOpsDrain(o, { singleOpId = null } = {}) {
+  requireHerdr();
+  const project = projectRoot(o);
+  let team;
+  if (o.round || o.context || o.record) {
+    team = selectRound(o);
+  } else if (singleOpId) {
+    const found = store.getOp(project, singleOpId);
+    if (!found) throw new Error(`找不到队列请求 ${singleOpId}`);
+    const round = store.getRound(project, found.round);
+    if (!round) throw new Error(`找不到轮次 ${found.round}`);
+    team = { ...round, project };
+  } else {
+    throw new Error('请指定 --round R（或 --context C）');
+  }
+  const caller = senderPanel(o);
+  assertSecretaryAuthority(o, team, caller, '队列消费', { allowDirect: false });
+
+  fs.mkdirSync(path.dirname(team.record), { recursive: true });
+  if (lockPanelCommands(path.dirname(team.record))) return;
+
+  const targetOpId = singleOpId ?? o.op ?? null;
+  const retry = Boolean(targetOpId || o.retry);
+  const reclaimRunning = Boolean(targetOpId);
+  const candidates = targetOpId
+    ? [store.getOp(team.project, targetOpId)].filter(Boolean)
+    : store.listOps(team.project, team.id, { status: retry ? undefined : 'pending' })
+      .filter(op => retry ? (op.status === 'pending' || op.status === 'failed') : op.status === 'pending');
+  if (targetOpId && !candidates.length) throw new Error(`轮次 ${team.id} 中找不到队列请求 ${targetOpId}`);
+
+  const executed = [];
+  let latestContext = store.getRound(team.project, team.id).context;
+  for (const candidate of candidates) {
+    if (candidate.round !== team.id) throw new Error(`队列请求 ${candidate.id} 不属于轮次 ${team.id}`);
+    if (candidate.status === 'completed') {
+      const liveReq = rebindLivePanelData(team, candidate.requester, caller.socket);
+      executed.push({ op: candidate.id, action: candidate.action, status: 'completed', reused: true, requester: liveReq, result: candidate.result });
+      continue;
+    }
+    const claimed = store.claimOp(team.project, candidate.id, { retry, reclaimRunning });
+    if (!claimed) continue;
+    const liveRequester = rebindLivePanelData(team, claimed.requester, caller.socket);
+    const liveReplyTo = rebindLivePanelData(team, claimed.replyTo, caller.socket);
+    if (!isDeepStrictEqual(liveRequester, claimed.requester) || !isDeepStrictEqual(liveReplyTo, claimed.replyTo)) {
+      store.updateOp(team.project, claimed.id, { requester: liveRequester, replyTo: liveReplyTo });
+    }
+    try {
+      if (claimed.action === 'spawn') {
+        let p = claimed.payload;
+        if (p.configDelta) {
+          latestContext = applyConfigDeltaToRound(team, p.configDelta);
+          p = { ...p, configDelta: null, appliedContext: latestContext };
+          store.updateOp(team.project, claimed.id, { payload: p });
+        } else {
+          latestContext = store.getRound(team.project, team.id).context ?? p.appliedContext ?? p.baseContext;
+        }
+        const { snap } = snapshotFrom({ context: latestContext, set: [] }, team.project);
+        const existingRun = claimed.linkedRunId ? store.getRun(team.project, claimed.linkedRunId) : null;
+        const spawnOpts = {
+          context: latestContext, task: p.task, prompt: p.prompt, cwd: p.cwd,
+          fresh: p.fresh, name: p.name, direction: p.direction, routeFrom: p.routeFrom,
+          legacyPrototype: p.legacyPrototype, startTimeout: o.startTimeout, project: team.project,
+        };
+        const result = executeSpawn(spawnOpts, {
+          role: p.role, context: latestContext, snap, team, caller,
+          replyToData: liveReplyTo, requesterData: liveRequester,
+          skipLock: true, existingRun,
+          onRunCreated: run => store.updateOp(team.project, claimed.id, { linkedRunId: run.id }),
+        });
+        const ok = Boolean(result.delivered && (result.recorded !== false || result.borrowed));
+        const status = ok ? 'completed' : 'failed';
+        const errMsg = !result.delivered ? (result.note || '面板等待交互，未送达')
+          : result.recorded === false ? (result.note || '首条任务已开始但未核实原生会话 ID') : null;
+        store.updateOp(team.project, claimed.id, {
+          status, linkedRunId: result.run ?? claimed.linkedRunId ?? null, result, error: errMsg,
+        });
+        executed.push({ op: claimed.id, action: 'spawn', status, requester: liveRequester, result, ...(errMsg ? { error: errMsg } : {}) });
+      } else if (claimed.action === 'close') {
+        const p = claimed.payload;
+        const closeRef = panelRef(p.target);
+        const closeSocket = targetSocket({ project: team.project }, closeRef);
+        const closeLive = panelTarget(closeSocket, closeRef, { allowShell: true });
+        const closeCtx = roundContextForPanel(closeSocket, closeLive, closeRef, { round: team.id, project: team.project });
+        if (closeCtx.team && closeCtx.team.id !== team.id) {
+          throw new Error(`目标面板 ${closeLive.pane_id} 属于轮次 ${closeCtx.team.id}，拒绝跨轮关闭`);
+        }
+        const result = executeClose(
+          { force: p.force, takeover: p.takeover, project: team.project },
+          { target: p.target, expectedRun: p.expectedRun, expectedTask: p.expectedTask, checkAuthority: false },
+        );
+        store.updateOp(team.project, claimed.id, { status: 'completed', result, error: null });
+        executed.push({ op: claimed.id, action: 'close', status: 'completed', requester: liveRequester, result });
+      }
+    } catch (err) {
+      store.updateOp(team.project, claimed.id, {
+        status: 'failed',
+        linkedRunId: err.run ?? claimed.linkedRunId ?? null,
+        error: err.message,
+      });
+      executed.push({ op: claimed.id, action: claimed.action, status: 'failed', requester: liveRequester, error: err.message });
+    }
+  }
+
+  latestContext = store.getRound(team.project, team.id).context ?? latestContext;
+  const receipts = sendOpsReceipts(team, executed, latestContext);
+  out({
+    round: team.id, context: latestContext, processed: executed.length,
+    results: executed.map(({ requester: _, ...rest }) => rest),
+    receipts,
+  });
+}
+
+function cmdOpsStatus(o) {
+  const opId = o._[2];
+  const project = projectRoot(o);
+  if (opId) {
+    const op = store.getOp(project, opId);
+    if (!op) throw new Error(`找不到队列请求 ${opId}`);
+    return out(op);
+  }
+  const team = selectRound(o);
+  if (!team) return out({ ops: [] });
+  out({ round: team.id, ops: store.listOps(team.project, team.id, { status: o.status }) });
+}
+
+function cmdOps(o) {
+  const action = o._[1];
+  if (action === 'spawn') return cmdOpsSpawn(o);
+  if (action === 'close') return cmdOpsClose(o);
+  if (action === 'drain') return cmdOpsDrain(o);
+  if (action === 'apply') {
+    const opId = o._[2];
+    need({ op: opId }, 'op');
+    return cmdOpsDrain(o, { singleOpId: opId });
+  }
+  if (action === 'status') return cmdOpsStatus(o);
+  throw new Error('用法：hms ops spawn|close|drain|apply|status ...');
 }
 
 function selectRound(o) {
@@ -1772,7 +2663,7 @@ function cmdRecover(o) {
   const caller = senderPanel(o);
   const secretaryId = caller.sessionId ?? panelSessionId(caller.socket, caller.live);
   const secretaryKey = sessionKey(team.secretary.tool, team.secretary.sessionId);
-  if (sessionKey(caller.live.agent, secretaryId) !== secretaryKey) throw new Error('请从会话索引恢复本轮秘书，再执行 recover');
+  if (sessionKey(caller.live.agent, secretaryId) !== secretaryKey) throw new Error('请用会话索引中的会话 ID 恢复本轮秘书，再执行 recover');
   const startTimeout = Number(o.startTimeout ?? 60000);
   if (!Number.isFinite(startTimeout) || startTimeout < 0) throw new Error('--start-timeout 需要非负毫秒数');
   syncIndex(team.project, team.id);
@@ -1783,8 +2674,9 @@ function cmdRecover(o) {
   const manual = [];
   const needed = new Set([secretaryKey]);
   for (const run of runs) {
-    const parent = sessionKey(run.parent?.tool, run.parent?.sessionId);
-    if (parent) needed.add(parent);
+    const owner = run.replyTo ?? run.parent;
+    const ownerKey = sessionKey(owner?.tool, owner?.sessionId);
+    if (ownerKey) needed.add(ownerKey);
     if (['completed', 'failed'].includes(run.status)) continue;
     const key = sessionKey(run.actualTool ?? run.tool, run.sessionId);
     if (!key || run.carrier !== 'herdr' || run.startup !== 'started' || run.panel?.closed) {
@@ -1796,6 +2688,13 @@ function cmdRecover(o) {
     group.push(run);
     groups.set(key, group);
   }
+  for (const op of store.listOps(team.project, team.id)) {
+    if (op.status === 'completed') continue;
+    for (const entry of [op.requester, op.replyTo]) {
+      const k = sessionKey(entry?.tool, entry?.sessionId ?? entry?.session);
+      if (k) needed.add(k);
+    }
+  }
   const panels = recoveryPanels(caller.socket, needed);
   const workers = [];
   for (const [key, group] of groups) {
@@ -1805,13 +2704,41 @@ function cmdRecover(o) {
   }
   panels.set(secretaryKey, [{ socket: caller.socket, agent: caller.live, sessionId: secretaryId }]);
   for (const run of runs) {
-    const key = sessionKey(run.parent?.tool, run.parent?.sessionId);
+    const owner = run.replyTo ?? run.parent;
+    const key = sessionKey(owner?.tool, owner?.sessionId);
     const matches = panels.get(key) ?? [];
     if (matches.length !== 1) continue;
     const { socket, agent, sessionId } = matches[0];
-    store.updateRun(team.project, run, { parent: panelData(socket, agent, sessionId) });
+    const rebound = panelData(socket, agent, sessionId);
+    const isSec = key === secretaryKey;
+    const changes = run.replyTo
+      ? { replyTo: { ...rebound, ...(isSec ? { targetRole: 'secretary' } : {}) } }
+      : { parent: rebound };
+    if (run.replyTo && sessionKey(run.parent?.tool, run.parent?.sessionId) === key) changes.parent = rebound;
+    store.updateRun(team.project, run, changes);
     const task = workers.flatMap(w => w.tasks).find(t => t.run === run.id);
-    if (task) task.replyAddress = panelAddress(socket, agent, false, run.task, undefined, { project: team.project, run: run.id });
+    if (task) {
+      task.replyAddress = panelAddress(socket, agent, false, run.task, undefined, {
+        project: team.project, run: run.id, ...(isSec ? { targetRole: 'secretary' } : {}),
+      });
+    }
+  }
+  // 同时重绑未完成队列请求里的 requester 与 replyTo，避免重启后回执或新成员回报指向旧面板。
+  for (const op of store.listOps(team.project, team.id)) {
+    if (op.status === 'completed') continue;
+    const rebind = entry => {
+      if (!entry) return entry;
+      const k = sessionKey(entry.tool, entry.sessionId ?? entry.session);
+      const matches = panels.get(k) ?? [];
+      if (matches.length !== 1) return entry;
+      const { socket, agent, sessionId } = matches[0];
+      return { ...entry, ...panelData(socket, agent, sessionId) };
+    };
+    const nextRequester = rebind(op.requester);
+    const nextReplyTo = rebind(op.replyTo);
+    if (!isDeepStrictEqual(nextRequester, op.requester) || !isDeepStrictEqual(nextReplyTo, op.replyTo)) {
+      store.updateOp(team.project, op.id, { requester: nextRequester, replyTo: nextReplyTo });
+    }
   }
   const known = new Set(runs.map(r => sessionKey(r.actualTool ?? r.tool, r.sessionId)));
   const historical = store.roundMembers(team.project, team.id)
@@ -1937,21 +2864,27 @@ const HELP = `hms — Herdr 角色调度
   where [--herdr-session NAME] [--parent PANE或地址] [--session-id ID]
   tab [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--round R | --context C] [--project DIR]
                                                         查看当前标签页的存活面板与身份（合并 SQLite 与手动登记）
-  spawn ROLE --context C --task ID --prompt 正文 [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--fresh --cwd DIR] [--route-from ROLE]
+  spawn ROLE --context C --task ID --prompt 正文 [--reply-to 地址|secretary] [--direct] [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--fresh --cwd DIR] [--route-from ROLE]
+  ops spawn ROLE --context C --task ID --prompt 正文 [--reply-to 地址|secretary] [--cwd DIR] [--fresh] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址]
+  ops spawn --context C --batch [--reply-to 地址|secretary] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址] < items.json
+  ops close 地址... [--round R | --context C] [--force] [--takeover] [--request-id ID] [--secretary 地址]
+  ops drain --round R [--op op:…] [--retry]             仅秘书消费待处理显式面板开/关队列并回传结果
+  ops apply op:… [--round R]                            仅秘书按单号消费或重试指定队列请求
+  ops status [op:…] --round R | --context C             查看显式面板运维队列状态
   prompt PANE或地址 --prompt 正文 [--herdr-session NAME]
   native ROLE --context C --caller 宿主工具 [--caller-model M] --task ID --prompt 正文 [--cwd DIR]
   run ROLE --context C --task ID --prompt 正文 [--cwd DIR] [--lock 目录]
-  notify --to 地址 --task ID --role ROLE --status completed|blocked|failed --summary 正文 [--wait-ms 0..60000] [--herdr-session NAME]
-  close 地址 [--force]                                   移交管理的既有面板用 close PANE --takeover [--herdr-session NAME]
+  notify --to 地址 --task ID --role ROLE --status completed|blocked|failed --summary 正文 [--silent] [--wait-ms 0..60000] [--herdr-session NAME]
+  close 地址 [--force] [--direct]                        移交管理的既有面板用 close PANE --takeover [--herdr-session NAME]
   ls --round R | --context C | --record 索引路径 [--run RUN] [--herdr-session NAME]
   recover --round R [--project DIR]                     在恢复后的秘书会话中接回未完成的 worker
   argv ROLE [--context C] [--headless] [--fresh] [--route-from ROLE]  预览实际工具命令
 
---context 使用本轮 ctx:… 短 ID，--parent / --to 和面板管理使用 hms:… 短 ID。
-where 核对当前发起面板，spawn 重新核对并在同一标签页分屏。--herdr-session 指定 Herdr 会话名，--session-id 指 agent 原生会话 ID。
-默认由主会话担任秘书，--on 指定当前阶段需要的身份。附加技能写进受派成员的首条消息。
+--context 使用本轮 ctx:… 短 ID，--parent / --to / --reply-to 和面板管理使用 hms:… 短 ID，队列单号使用 op:… 短 ID。
+where 核对当前发起面板，团队模式下显式面板的开/关由秘书通过 ops drain 消费（非秘书用 ops spawn / ops close 入队，仅在用户明确授权应急时加 --direct）。
+目标为秘书的 notify 自动静默写入 SQLite，不唤醒秘书；非秘书成员禁止向秘书发送普通 prompt。
 --route-from ROLE 为显式 prototype 面板借用项目 roles.ROLE 的工具、模型和等级。
---fresh 用项目的 frontend 或 backend 配置，在本票 worktree 开显式新面板。--project DIR 指定主项目。`;
+--fresh 用项目的 frontend 或 backend 等身份配置，在本票 worktree 开显式新面板。--project DIR 指定主项目。`;
 
 export function main(argv) {
   const o = parseArgs(argv);
@@ -1960,7 +2893,7 @@ export function main(argv) {
     o.legacyPrototype = o._[1] === 'wayfinder' && o.routeFrom !== undefined;
     o._[1] = o.legacyPrototype ? 'prototype' : currentRole(o._[1]);
   }
-  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, tab: cmdTab, spawn: cmdSpawn, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
+  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, tab: cmdTab, spawn: cmdSpawn, ops: cmdOps, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
   if (!cmd || o.help || cmd === 'help') return out(HELP);
   if (cmd === 'config') {
     const project = o.context ? snapshotFrom(o, projectRoot(o)).snap.project : projectRoot(o);
@@ -1971,7 +2904,9 @@ export function main(argv) {
     if (o[key] !== undefined) throw new Error(`不再支持 --${key} 文件通信；使用 --context / --prompt 直接传递正文，输出直接返回调用方`);
   }
   if (o.session !== undefined) throw new Error('用 --herdr-session 指定 Herdr 会话名称，用 --session-id 指定 agent 原生会话 ID');
-  if (o.routeFrom !== undefined && !['argv', 'spawn'].includes(cmd)) throw new Error('--route-from 用于 argv prototype 和 spawn prototype');
+  if (o.routeFrom !== undefined && !['argv', 'spawn'].includes(cmd) && !(cmd === 'ops' && o._[1] === 'spawn')) {
+    throw new Error('--route-from 用于 argv prototype、spawn prototype 和 ops spawn prototype');
+  }
   if (!table[cmd]) throw new Error(`未知命令 ${cmd}；运行 hms help 查看用法`);
   return table[cmd](o);
 }
