@@ -2,8 +2,9 @@
 // herdr-translator 的机械操作脚本：查询同标签页身份与翻译者、手动登记翻译者、
 // 发言方投递待译正文、翻译者将用户回复准确回传原面板。
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { agentInfo, herdr, inspectTab, nowIso, panelSessionId, senderPanel } from '../../herdr-mattpocock-skills/scripts/hms.mjs';
+import {
+  agentInfo, herdr, inspectTab, isMainModule, nowIso, panelSessionId, senderPanel,
+} from '../../herdr-mattpocock-skills/scripts/hms.mjs';
 import { clearTabTranslator, markTabSenderReplied, recordTabSender, registerTabTranslator, resolveReplyTarget } from '../../herdr-mattpocock-skills/scripts/tab-state.mjs';
 
 const BOOL = new Set(['replace', 'help']);
@@ -223,7 +224,7 @@ export function main(argv) {
   return table[cmd](o);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (e) {
     process.stderr.write(`herdr-translator: ${e.message}\n`);
     process.exitCode = 1;

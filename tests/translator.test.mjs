@@ -12,6 +12,13 @@ const hms = path.join(skillsDir, 'herdr-mattpocock-skills/scripts/hms.mjs');
 const setup = path.join(skillsDir, 'herdr-setup/scripts/setup.mjs');
 const translatorCli = path.join(skillsDir, 'herdr-translator/scripts/translator.mjs');
 
+function linkSkill(dir, script) {
+  const skill = path.dirname(path.dirname(script));
+  const link = path.join(dir, path.basename(skill));
+  fs.symlinkSync(skill, link, 'junction');
+  return path.join(link, path.relative(skill, script));
+}
+
 function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hms-translator-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -182,8 +189,49 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
   const calls = () => fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
   const clearCalls = () => fs.rmSync(callsFile, { force: true });
 
-  return { dir, project, config, socket, runHms: (a, o) => runScript(hms, a, o), runTr: (a, o) => runScript(translatorCli, a, o), state, mutateState, calls, clearCalls };
+  return { dir, project, config, socket, runScript, runHms: (a, o) => runScript(hms, a, o), runTr: (a, o) => runScript(translatorCli, a, o), state, mutateState, calls, clearCalls };
 }
+
+test('通过技能目录软链接调用 HMS 会执行入口', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hms-symlink-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [linkSkill(dir, hms), '--help'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^hms — Herdr 角色调度/);
+});
+
+test('通过技能目录软链接调用翻译者可以回传回复、查询并发送', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle' },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle' },
+    ],
+  });
+  linkSkill(f.dir, hms);
+  const linked = linkSkill(f.dir, translatorCli);
+
+  f.runTr(['register'], { pane: translator });
+  f.runTr(['send', '--message', '请确认配置'], { pane: source });
+
+  const result = f.runScript(linked, ['reply', '--to', '#1'], { pane: translator, input: '同意', raw: true });
+  assert.ok(result.stdout, 'reply 缺少投递回执');
+  const reply = JSON.parse(result.stdout);
+  assert.equal(reply.delivered, true);
+  assert.equal(reply.toNum, 1);
+  assert.equal(reply.toPane, source);
+  assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === source).prompts, [
+    '[来自用户（经翻译者转述）]\n同意',
+  ]);
+
+  const tab = f.runScript(linked, ['tab'], { pane: translator });
+  assert.equal(tab.senders[0].status, 'replied');
+
+  const sent = f.runScript(linked, ['send', '--message', '后续结果'], { pane: source });
+  assert.equal(sent.delivered, true);
+  assert.equal(sent.translatorPane, translator);
+});
 
 test('translator 默认不启用，挂载 herdr-translator 时自动联动核对、单例派工并跨阶段保留', t => {
   const f = tabFixture(t, {

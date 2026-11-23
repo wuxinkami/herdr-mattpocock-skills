@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { commandProblems, configuredRoles, configuredTools, currentRole, isRolePlaceholder, isSet, modeOptions, projectConfigPath, projectRoot, readRouting, roleSkills, toolId } from './routing.mjs';
 import { isShortReference, loadReference, saveReference } from './references.mjs';
@@ -2911,7 +2911,17 @@ export function main(argv) {
   return table[cmd](o);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+export function isMainModule(moduleUrl) {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (e) {
     process.stderr.write(`hms: ${e.message}\n`);
     process.exitCode = 1;
