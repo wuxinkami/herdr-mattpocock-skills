@@ -104,9 +104,11 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
 
   const args = ['install', '-a', 'codex,claude,agents', '--project', project];
   const { stdout } = run(args);
-  assert.equal(stdout.match(/^codex: /gm).length, 2);
+  assert.equal(stdout.match(/^codex: /gm).length, 3);
   assert.doesNotMatch(stdout, /^agents: /m);
   assert.ok(fs.existsSync(path.join(project, '.claude', 'skills', name, 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(project, '.claude', 'skills', 'herdr-translator', 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(project, '.agents', 'skills', 'herdr-translator', 'scripts', 'translator.mjs')));
   assert.ok(fs.existsSync(path.join(project, hookScript)));
   assert.equal(read(routing), '{"active":false}\n');
   assert.ok(!fs.existsSync(path.join(profile, '.codex')));
@@ -131,7 +133,9 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
   run(['uninstall', '--target', 'agents', '--project', project]);
   assert.deepEqual(json(hooksFile), userHooks);
   assert.ok(!fs.existsSync(path.join(project, hookScript)));
+  assert.ok(!fs.existsSync(path.join(project, '.agents', 'skills', 'herdr-translator')));
   assert.ok(fs.existsSync(path.join(project, '.claude', 'skills', name, 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(project, '.claude', 'skills', 'herdr-translator', 'SKILL.md')));
 });
 
 test('全局安装只配置用户目录，项目安装只写项目且继承用户状态栏', t => {

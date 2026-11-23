@@ -223,3 +223,20 @@ export function pendingReports(project, id) {
     FROM reports JOIN runs ON runs.id = reports.run_id
     WHERE runs.round_id = ${id} AND delivered_at IS NULL ORDER BY recorded_at, reports.rowid` });
 }
+
+export function tabIdentities(project, { round } = {}) {
+  if (!fs.existsSync(stateFile(project))) return { runs: [], members: [], secretaries: [] };
+  const runsQuery = round
+    ? sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel FROM runs WHERE round_id = ${round} ORDER BY seq DESC`
+    : sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel FROM runs ORDER BY seq DESC`;
+  const membersQuery = round
+    ? sql`SELECT round_id AS round, session_id AS sessionId, tool, role, identity FROM members WHERE round_id = ${round} ORDER BY seq DESC`
+    : sql`SELECT round_id AS round, session_id AS sessionId, tool, role, identity FROM members ORDER BY seq DESC`;
+  const roundsQuery = round
+    ? sql`SELECT id AS round, secretary FROM rounds WHERE id = ${round} AND secretary IS NOT NULL ORDER BY rowid DESC`
+    : sql`SELECT id AS round, secretary FROM rounds WHERE secretary IS NOT NULL ORDER BY rowid DESC`;
+  const runs = access(project, { query: runsQuery }).map(r => ({ ...r, panel: r.panel ? JSON.parse(r.panel) : null }));
+  const members = access(project, { query: membersQuery });
+  const secretaries = access(project, { query: roundsQuery }).map(r => ({ round: r.round, ...JSON.parse(r.secretary) }));
+  return { runs, members, secretaries };
+}

@@ -8,7 +8,7 @@ HMS（`herdr-mattpocock-skills`）按工作性质选择 agent、模型和思考�
 
 开工前，用户可在身份表为任意身份填写一个或多个本轮技能，包含稍后才会派工的身份。每阶段只核对新增或变更的行。秘书或 PM 开窗口时，脚本把接收身份选定的每项技能以 `$技能名` 写入首条任务消息。用户明确要求保存时由 setup 写入该身份的项目默认值。
 
-HMS 和 `herdr-setup` 在仓库的 `skills/` 下平级，共用安装器。常见 CLI 的[适配模板](../../skills/herdr-setup/templates/routing.json)归 setup 管理，Gemini 使用 `agy`，DSH 使用 `dst`。setup 展示项目 `.agents/herdr/routing.json` 中已有身份的 CLI、模型和思考等级，缺少的身份留空。用户只补填用到的身份或指明要调整的字段，setup 将答复合并到现有配置。新增身份的思考等级留空时用 `high`。主会话沿用自身设置。
+HMS、`herdr-setup` 和 `herdr-translator` 在仓库的 `skills/` 下平级，共用安装器。常见 CLI 的[适配模板](../../skills/herdr-setup/templates/routing.json)归 setup 管理，Gemini 使用 `agy`，DSH 使用 `dst`。setup 展示项目 `.agents/herdr/routing.json` 中已有身份的 CLI、模型和思考等级，缺少的身份留空。用户只补填用到的身份或指明要调整的字段，setup 将答复合并到现有配置。新增身份的思考等级留空时用 `high`。主会话沿用自身设置。
 
 HMS 日常读取项目激活配置。临时换 CLI 时沿用项目为该 CLI 填过的唯一型号。有多个或没有具体型号时问一次，用户可明确选 `default`。团队中途新增身份或更换配置时只补确认变化项，用户亲自点名即为确认。工具各入口的选型方式归 [setup 参数参考](../../skills/herdr-setup/references/cli-options.md)。
 
@@ -16,9 +16,10 @@ HMS 日常读取项目激活配置。临时换 CLI 时沿用项目为该 CLI 填
 
 | 身份 | 会话与职责 |
 | --- | --- |
-| 秘书 `secretary` | 用户启用 HMS 的主面板。传达和广播用户指令、调度对应成员、汇总回报。 |
+| 秘书 `secretary` | 用户启用 HMS 的主面板，纯路由身份。传达和广播用户指令、调度对应成员、汇总回报；默认禁止读取或分析项目代码（仅用户明确点名要求秘书看某文件时破例）。 |
 | 需求对齐 `grill` | 显式面板承接 grilling、Wayfinder、规格和拆票。同一需求的访谈、写规格和拆票可以在同一条对话继续。 |
 | 原型 `prototype` | 显式面板，独立配置。秘书或 PM 可以直接派原型。一张 Wayfinder 原型票在同一面板体验、确认并写回 map。 |
+| 翻译者 `translator` | 同标签页唯一显式面板，默认不启用。承接挂有 `$herdr-translator` 的发言方面向用户的最终回复与 `grill` 提问，保真转译为通俗人话并标明来源，再把用户回复准确回传原面板；默认不读代码，仅解惑时按需只读、严禁修改。 |
 | PM `pm` | 唯一显式 PM。按用户选定的 `implement` 或 `implement-spec` 调度实现者，在用户授权范围内审批或合并，回报秘书。 |
 | 前端 `frontend` | 负责本票前端代码。 |
 | 后端 `backend` | 负责本票后端代码。 |
@@ -47,7 +48,7 @@ HMS 日常读取项目激活配置。临时换 CLI 时沿用项目为该 CLI 填
 
 ## 面板、回报和记录
 
-- `SKILL.md` 提供 HMS 的技能路由、命令和团队登记约定。派工正文附本轮配置的 `ctx:…` 短 ID、回报命令和该文件的路径。每次更新配置返回新 ID，原 ID 仍指向原快照。`herdr-setup` 只写项目路由配置。适配 Matt 的身份由对应技能确定工作内容。
+- `SKILL.md` 提供 HMS 的技能路由、命令和团队登记约定。派工正文附本轮配置的 `ctx:…` 短 ID、回报命令和该文件的路径。每次更新配置返回新 ID，原 ID 仍指向原快照。`herdr-setup` 只写项目路由配置。`herdr-translator` 可脱离 HMS 独立使用，也与 HMS 无缝联动：当本阶段启用身份挂载 `herdr-translator` 时，HMS 自动复用当前标签页已登记的手动翻译者或把 `translator` 纳入核对并由秘书跨阶段持有（借用面板始终不自动关闭）。`hms tab` 合并项目 SQLite 与用户全局标签页状态，一次列出同标签页存活面板与身份（HMS 面板与手动发言方均零上报）。适配 Matt 的身份由对应技能确定工作内容。
 - 每个需要派工的 agent 都可以调用 HMS。脚本核对发起面板的 Herdr 会话，在同一工作区和标签页分屏，随任务传递任务标识、HMS 入口和发起者的回报地址。地址绑定 Herdr socket 与终端。恢复后，团队回报按已核实的原生会话重新绑定发起者。
 - 面板地址使用 `hms:…` 短 ID。两类短 ID 都在当前账号的 `${XDG_STATE_HOME:-~/.local/state}/hms/refs/` 解析，同一账号下各宿主和 worktree 共用。现有 Base64 参数仍可读取，后续派工和配置更新返回短 ID。
 - 团队回报核对任务和身份后先写入 SQLite，再投递给发起者。发起者等待审批时最多等一分钟。重发相同回报复用库内记录，Herdr 确认投递后写入送达时间。原生 subagent 由宿主接收返回值，无头 CLI 输出直返。

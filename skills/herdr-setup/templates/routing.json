@@ -162,6 +162,7 @@
     "pm": {"tool":"","model":"","effort":"high","carrier":"herdr"},
     "grill": {"tool":"","model":"","effort":"high","carrier":"herdr"},
     "prototype": {"tool":"","model":"","effort":"high","carrier":"herdr"},
+    "translator": {"tool":"","model":"","effort":"high","carrier":"herdr"},
     "frontend": {"tool":"","model":"","effort":"high","carrier":"herdr"},
     "backend": {"tool":"","model":"","effort":"high","carrier":"herdr"},
     "searcher": {"tool":"","model":"","effort":"high","carrier":"auto"},

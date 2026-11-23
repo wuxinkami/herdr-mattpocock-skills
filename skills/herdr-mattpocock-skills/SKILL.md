@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 用户在主会话明确启用 HMS 后，最初的主 agent 在该会话及其恢复会话里始终担任秘书。尚未启用 HMS 时，单独点名 Matt 技能就按原技能执行。收到带身份、任务和回报地址的派工时，沿用受派身份。
 
-秘书接收用户指令、调度面板、广播意图和收回报。用户在秘书处点名技能时，把原请求和技能名交给对应身份，即使宿主已经展开了技能正文。用户在负责该需求的面板里点下一步时，由原 agent 继续。广播给多个成员时，按本轮实际接收者逐个 `hms prompt`，匿名成员由发起者传达。
+秘书只做路由：接收用户指令、维护本轮配置、调度面板、广播意图和收回报，**默认禁止读取项目源码、仓库文档或自行做代码搜索、技术分析与实现**（任何看码与调研请求派给 `searcher`、`grill` 或 `pm`，仅当用户在当前消息明确点名要求秘书亲自看某文件时破例）。用户在秘书处点名技能时，把原请求和技能名交给对应身份，即使宿主已经展开了技能正文。用户在负责该需求的面板里点下一步时，由原 agent 继续。广播给多个成员时，按本轮实际接收者逐个 `hms prompt`，匿名成员由发起者传达。
 
 | 用户要做的事 | 执行者与会话 |
 | --- | --- |
@@ -21,6 +21,7 @@ disable-model-invocation: true
 | 用户要求推进 map | 按当前票的 `wayfinder:<type>` 标签派工。只给 map 时选下一张可办的票。每张普通决策票开新的 `grill` 显式面板，原型票直接开一个新的 `prototype` 面板，research 走 `searcher`。首条派工带上 `wayfinder`、map、当前票。整图收敛后，由一个 `grill` 会话读取主 map 和关联决策，依用户要求写规格、拆票。 |
 | 独立做原型，或某个设计问题要看原型 | 秘书、PM 或需求对齐面板可派显式 `prototype`。在原型面板体验并确认，结果与原型引用回到发起者。 |
 | `implement` 或 `implement-spec` | 由秘书派全队唯一的显式 PM，再由 PM 调度本票所需的实现者。研究用 `searcher`，独立评审用 `reviewer`，独立方案用 `designer`，工作流要求独立合并时用 `merger`。 |
+| 为面向用户的发言启用翻译（`$herdr-translator`） | `translator` 默认不启用。当本阶段任一启用身份（常见为 `pm`、`grill`）挂载 `herdr-translator` 技能或用户显式开启时，先用 `hms tab` 检查当前标签页：已有手动翻译者则直接复用（借用面板，HMS 不关闭），否则由秘书核对配置并派同标签页唯一显式 `translator`（自动注入 `$herdr-translator`）。`translator` 跨阶段常驻（`grill` 退出后留给 `pm`），仅整轮收尾时由秘书关闭自己启动的面板。 |
 
 访谈结束后保留原面板，用户可在同一条对话中继续写规格或拆票。`grill` 将已发布的规格和开发票入口回报秘书。秘书请用户选择按票实现、整组实现或收尾。用户已选实施方式时直接带着选择和产物派 PM。
 
@@ -52,12 +53,14 @@ hms spawn "$target_role" --context "$context" --task "$task" --prompt "$prompt"
 
 ```bash
 hms where
+hms tab
 hms spawn "$role" --context "$context" --task "$task" --prompt "$prompt"
 hms prompt "$address" --prompt "$prompt"
 hms notify --to "$reply_address" --task "$task" --role "$role" --status completed --summary "$summary"
 hms close "$address"
 ```
 
+- `hms tab` 查看当前标签页内所有存活面板及其身份（自动合并项目 `hms.sqlite3` 记录与手动翻译者登记），并标出当前翻译者与活跃发言来源。
 - `spawn` 在发起面板所属的 Herdr 会话、工作区和标签页分屏。返回的 `address` 是绑定 socket 和面板的 `hms:…` 短 ID，用于续发或关闭。`delivered: false` 时先处理面板等待项，再用 `prompt` 补发返回的完整正文。再派工和回报照抄收到的 `--parent` 和 `--to` 短 ID。票级新实现者加 `--fresh --cwd "$worktree"`，沿用本轮 context。查主项目配置加 `--project "$project"`。
 - 团队显式成员在 Herdr 观察到首条任务活动并取得原生会话 ID 后登记，处理等待项后用原地址补发同样适用。首条任务确认超时时，先检查面板是否已收到任务或留下草稿。任务已开始且返回 `recorded: false` 时，核实 ID 后用 `record add --run "$run"` 补登。
 - 用任务正文附带的 `notify` 回报，状态可填 `completed`、`blocked`、`failed`。团队回报先入库，再投递给发起者。发起者等待审批时最多等一分钟，超时可使用原命令重发。

@@ -10,17 +10,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { commandProblems, configuredRoles, configuredTools, currentRole, isRolePlaceholder, isSet, modeOptions, projectConfigPath, projectRoot, readRouting, roleSkills, toolId } from './routing.mjs';
 import { isShortReference, loadReference, saveReference } from './references.mjs';
+import { clearTabTranslator, findLiveSenders, readTabState, registerTabTranslator } from './tab-state.mjs';
 import * as store from './store.mjs';
 
 export const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SETUP_DIR = path.join(path.dirname(SKILL_DIR), 'herdr-setup');
 const HMS = path.join(SKILL_DIR, 'scripts', 'hms.mjs');
 const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SINGLETON_NAME_RE = /^hms-[0-9a-f]{12}-([a-z][a-z0-9_-]*)$/;
 const SESSION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const PANEL_ROLES = new Set(['pm', 'frontend', 'backend', 'grill', 'prototype']);
+const TRANSLATOR_SKILL = 'herdr-translator';
+const PANEL_ROLES = new Set(['pm', 'frontend', 'backend', 'grill', 'prototype', 'translator']);
 const DEVELOPMENT_ROLES = new Set(['pm', 'frontend', 'backend', 'merger']);
-const ROLE_USE = {
+export const ROLE_USE = {
   secretary: '用户指令与团队通信', pm: '团队派工与收尾', grill: '需求对齐、规格与工单', prototype: '原型验证',
+  translator: '面向用户的通俗转译与回复回传',
   frontend: '前端实现', backend: '后端实现', searcher: '搜索与研究',
   reviewer: '审查', designer: '独立方案', merger: '授权合并',
 };
@@ -170,7 +174,7 @@ function resolveBindings(raw, tools, host = {}) {
       res = { tool: p.tool, model: p.model, effort: p.effort, ...own, inherits: inherit };
     }
     if (name === 'secretary') res = { ...res, tool: 'current', model: 'inherit', effort: 'inherit', carrier: 'current' };
-    else if (name === 'grill' || name === 'prototype') res.carrier = 'herdr';
+    else if (name === 'grill' || name === 'prototype' || name === 'translator') res.carrier = 'herdr';
     else if (res.carrier === 'current') res.carrier = PANEL_ROLES.has(name) ? 'herdr' : 'auto';
     if (!res.tool && res.enabled !== false) throw new Error(`身份 ${name} 缺少 tool`);
     res.model ??= 'default';
@@ -219,7 +223,19 @@ export function checkRole(name, r, tools, caller) {
   return problems;
 }
 
-export function makeSnapshot(config, { sets = [], mode = 'complex', host = {}, off = [], on = [], source = null, project = process.cwd() } = {}) {
+function roleEffectiveSkills(name, roleConfig, role) {
+  const own = roleConfig?.[name]?.skills ?? role?.skills ?? [];
+  return name === 'translator' ? [...new Set([TRANSLATOR_SKILL, ...own])] : own;
+}
+
+function needsTranslator(roleConfig, required, scoped, explicitOff) {
+  if (explicitOff.has('translator') || roleConfig.translator?.enabled === false) return false;
+  const active = scoped ? ['secretary', ...required] : Object.keys(roleConfig);
+  return active.some(name => name !== 'translator' && roleConfig[name]?.enabled !== false &&
+    (roleConfig[name]?.skills ?? []).includes(TRANSLATOR_SKILL));
+}
+
+export function makeSnapshot(config, { sets = [], mode = 'complex', host = {}, off = [], on = [], source = null, project = process.cwd(), borrowedTranslator = undefined } = {}) {
   if (mode !== 'simple' && mode !== 'complex') throw new Error(`未知模式 ${mode}`);
   const tools = toolsForOverrides(config.tools, sets);
   if (host.tool) host = { ...host, tool: toolId(tools, host.tool) ?? host.tool };
@@ -228,6 +244,7 @@ export function makeSnapshot(config, { sets = [], mode = 'complex', host = {}, o
   const projectModels = config.projectModels ?? projectModelChoices(before);
   const roleConfig = overrideRoles(raw, sets, tools, before, projectModels);
   const required = new Set((config.required ?? []).map(currentRole));
+  const explicitOff = new Set(off.map(currentRole));
   for (const [enabled, names] of [[false, off], [true, on]]) {
     for (const n of names.map(currentRole)) {
       if (!enabled && n === 'secretary') throw new Error('启用 HMS 的主会话始终担任秘书');
@@ -236,11 +253,18 @@ export function makeSnapshot(config, { sets = [], mode = 'complex', host = {}, o
     }
   }
   if ([...required].some(name => name !== 'pm' && DEVELOPMENT_ROLES.has(name))) required.add('pm');
+  const scoped = Boolean(config.scoped || on.length || required.size);
+  const translatorNeeded = needsTranslator(roleConfig, required, scoped, explicitOff);
+  if (scoped && translatorNeeded) required.add('translator');
   const roles = resolveBindings(roleConfig, tools, host);
+  const activeBorrowed = explicitOff.has('translator') || roleConfig.translator?.enabled === false
+    ? null
+    : (borrowedTranslator !== undefined ? borrowedTranslator : (config.borrowedTranslator ?? null));
+  const keepBorrowed = activeBorrowed && (required.has('translator') || translatorNeeded) ? activeBorrowed : null;
   return {
     schemaVersion: 6, createdAt: nowIso(), mode, project, projectModels,
     configSource: source, host, roles, roleConfig, tools, required: [...required],
-    scoped: Boolean(config.scoped || on.length || required.size), confirmed: false,
+    scoped, translatorNeeded, ...(keepBorrowed ? { borrowedTranslator: keepBorrowed } : {}), confirmed: false,
   };
 }
 
@@ -248,11 +272,19 @@ const showVal = (v, label) => (v === 'default' ? `工具默认，${label}未核�
 const showTool = r => (r.tool === 'current' ? '当前会话（未知）' : r.tool);
 
 export function snapshotTable(s, selected) {
-  const names = selected ?? (s.scoped ? ['secretary', ...s.required] : Object.keys(s.roles));
+  const defaultNames = s.scoped
+    ? ['secretary', ...s.required]
+    : [...Object.keys(s.roles), ...(s.translatorNeeded ? ['translator'] : [])];
+  const names = selected ?? defaultNames;
   const lines = ['| 身份 | 本轮用途 | 工具 | 模型 | 思考等级 | 执行方式 | 本轮技能 | 备注 |', '| --- | --- | --- | --- | --- | --- | --- | --- |'];
   for (const n of new Set(names)) {
     const r = s.roles[n];
-    const skills = cell((s.roleConfig?.[n]?.skills ?? r?.skills)?.join(', '));
+    const skills = cell(roleEffectiveSkills(n, s.roleConfig, r).join(', '));
+    if (n === 'translator' && s.borrowedTranslator && r?.enabled !== false) {
+      const b = s.borrowedTranslator;
+      lines.push(`| translator | ${ROLE_USE.translator} | ${cell(b.tool)} | 复用现有面板 | — | 复用同标签页（${cell(b.pane)}） | ${skills} | 手动打开，HMS 不关闭 |`);
+      continue;
+    }
     if (!r) {
       lines.push(`| ${cell(n)} | ${ROLE_USE[n] ?? '本轮需要'} | 待填写 | 待填写 | 待填写 | — | ${skills} | 派工前补齐 |`);
       continue;
@@ -328,12 +360,15 @@ function snapshotFrom(o, project) {
       }
       const next = makeSnapshot(base, {
         sets: o.set, on: roleList(o.on), off: roleList(o.off), mode: o.mode ?? snap.mode, host: snap.host, project: snap.project, source: snap.configSource,
+        borrowedTranslator: detectManualTabTranslator(o),
       });
       const considered = next.scoped
         ? [...snap.required, ...next.required, ...roleList(o.off).map(currentRole), ...overriddenRoles(o.set)]
-        : [...Object.keys(next.roleConfig), ...Object.keys(snap.roleConfig)];
+        : [...Object.keys(next.roleConfig), ...Object.keys(snap.roleConfig), ...(next.translatorNeeded ? ['translator'] : [])];
       const changed = [...new Set(considered)].filter(n =>
-        !isDeepStrictEqual(next.roles[n] ?? next.roleConfig[n], snap.roles[n] ?? snap.roleConfig[n]) || snap.required.includes(n) !== next.required.includes(n));
+        !isDeepStrictEqual(next.roles[n] ?? next.roleConfig[n], snap.roles[n] ?? snap.roleConfig[n]) ||
+        snap.required.includes(n) !== next.required.includes(n) ||
+        (n === 'translator' && !isDeepStrictEqual(next.borrowedTranslator ?? null, snap.borrowedTranslator ?? null)));
       const previousPanels = { ...snap.previousPanels };
       const handoffs = new Set(changed);
       if (promote) handoffs.add('frontend');
@@ -345,13 +380,17 @@ function snapshotFrom(o, project) {
       }
       return { snap: { ...snap, ...next, createdAt: snap.createdAt, confirmed: promote ? false : snap.confirmed, previousPanels }, changed: promote ? undefined : changed, promote };
     }
+    if ((snap.required.includes('translator') || snap.translatorNeeded) && snap.roles.translator?.enabled !== false) {
+      const liveBorrowed = detectManualTabTranslator(o);
+      if (liveBorrowed) snap.borrowedTranslator = liveBorrowed;
+    }
     return { snap };
   }
   const { file, config } = loadConfig(o, project);
   const host = currentHost(o, config.tools);
   // 默认从秘书开始分阶段核对。显式指定旧模式的调用仍可一次核对整个项目团队。
   const scoped = config.scoped || o.mode === undefined;
-  return { snap: makeSnapshot({ ...config, scoped }, { sets: o.set, mode: o.mode, host, off: roleList(o.off), on: roleList(o.on), source: file, project }) };
+  return { snap: makeSnapshot({ ...config, scoped }, { sets: o.set, mode: o.mode, host, off: roleList(o.off), on: roleList(o.on), source: file, project, borrowedTranslator: detectManualTabTranslator(o) }) };
 }
 
 function saveContext(snap) {
@@ -509,8 +548,8 @@ function dispatchPrompt(snap, { context, role, task, parent, self, cwd, body }) 
   const projectRules = path.join(snap.project, 'AGENTS.md');
   const hms = 'node ' + shellQuote(HMS);
   const lines = [`${role} · ${task}`];
-  const skills = snap.roleConfig[role]?.skills;
-  if (skills?.length) {
+  const skills = roleEffectiveSkills(role, snap.roleConfig);
+  if (skills.length) {
     lines.push('本次任务使用下列技能', skills.map(name => '$' + name).join(' '), '宿主未展开技能时，读取对应的已安装 SKILL.md。');
   }
   if (duties) lines.push(duties);
@@ -535,7 +574,7 @@ function requireHerdr() {
   if (!onPath('herdr')) throw new Error('找不到 herdr 命令');
 }
 
-function herdr(args, { socket, allowFail = false, timeout } = {}) {
+export function herdr(args, { socket, allowFail = false, timeout } = {}) {
   const env = { ...process.env };
   if (args[0] === 'session' && args[1] === 'list') {
     delete env.HERDR_SOCKET_PATH;
@@ -585,7 +624,7 @@ function selectedSocket(o, ref) {
   return socket;
 }
 
-function agentInfo(socket, target) {
+export function agentInfo(socket, target) {
   const res = herdr(['agent', 'get', target], { socket, allowFail: true })?.result;
   if (!res) return null;
   const a = typeof res.agent === 'object' && res.agent !== null ? res.agent : res;
@@ -841,7 +880,7 @@ function callerPanel(o, { checkCodex = false } = {}) {
   return null;
 }
 
-function senderPanel(o) {
+export function senderPanel(o) {
   const caller = callerPanel(o, { checkCodex: true });
   if (caller) {
     const { socket, live } = caller;
@@ -1020,7 +1059,7 @@ function agentMetadata(a, sessionId = reportedSessionId(a)) {
   return { observedTool: a?.agent, sessionId, model: header.model || a?.agent_model?.value, effort: header.effort || a?.agent_effort?.value };
 }
 
-function panelSessionId(socket, agent) {
+export function panelSessionId(socket, agent) {
   if (agent.agent === 'codex') {
     const visible = herdr(['pane', 'read', agent.pane_id, '--source', 'visible', '--lines', '2'], { socket, allowFail: true })?.raw;
     const ids = new Set(codexStatusFields(visible).map(([first]) => first).filter(field => SESSION_UUID_RE.test(field)));
@@ -1138,7 +1177,152 @@ function cmdArgv(o) {
 }
 
 function singletonRole(mode, role) {
-  return role === 'pm' || (mode === 'simple' && role === 'frontend');
+  return role === 'pm' || role === 'translator' || (mode === 'simple' && role === 'frontend');
+}
+
+function findProjectDbDir(startDir) {
+  if (!startDir) return null;
+  let dir = path.resolve(startDir);
+  for (;;) {
+    if (fs.existsSync(store.stateFile(dir))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function findLiveManualTranslator(socket, workspace, tab) {
+  const reg = readTabState(socket, workspace, tab).translator;
+  if (!reg || reg.source !== 'manual') return null;
+  return agentList(socket).find(p =>
+    p.workspace_id === workspace && p.tab_id === tab &&
+    p.pane_id === reg.pane && (!reg.terminal || p.terminal_id === reg.terminal)) ?? null;
+}
+
+function detectManualTabTranslator(o = {}) {
+  try {
+    if (!onPath('herdr')) return null;
+    const caller = callerPanel(o, { checkCodex: true });
+    if (!caller?.live?.workspace_id || !caller.live.tab_id) return null;
+    const live = findLiveManualTranslator(caller.socket, caller.live.workspace_id, caller.live.tab_id);
+    if (!live) return null;
+    return {
+      pane: live.pane_id, terminal: live.terminal_id, tool: live.agent,
+      sessionId: panelSessionId(caller.socket, live) ?? null, source: 'manual',
+      socket: caller.socket, workspace: live.workspace_id, tab: live.tab_id,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function inspectTab(o = {}) {
+  requireHerdr();
+  const { socket, live: self, sessionId: selfSessionId,
+    herdrSession = herdrSessions().find(s => s.socket_path === socket)?.name ?? null } = senderPanel(o);
+  const tabPanes = agentList(socket).filter(p => p.workspace_id === self.workspace_id && p.tab_id === self.tab_id);
+  if (!tabPanes.some(p => p.pane_id === self.pane_id && p.terminal_id === self.terminal_id)) tabPanes.unshift(self);
+
+  const dbDirs = new Set();
+  let filterRound = o.round;
+  if (o.context) {
+    const { snap } = snapshotFrom({ context: o.context, set: [] }, projectRoot(o));
+    dbDirs.add(snap.project);
+    if (!filterRound && snap.record) filterRound = store.roundKey(snap.project, snap.record);
+  }
+  if (o.project) dbDirs.add(path.resolve(o.project));
+  const cwdDb = findProjectDbDir(process.cwd());
+  if (cwdDb) dbDirs.add(cwdDb);
+  for (const p of tabPanes) {
+    const paneDb = findProjectDbDir(p.foreground_cwd || p.cwd);
+    if (paneDb) dbDirs.add(paneDb);
+  }
+
+  const allRuns = [];
+  const allMembers = [];
+  const allSecretaries = [];
+  const explicitProject = o.project ? path.resolve(o.project) : null;
+  for (const dir of dbDirs) {
+    const roundOpt = filterRound && (!explicitProject || dir === explicitProject || o.context) ? { round: filterRound } : {};
+    const data = store.tabIdentities(dir, roundOpt);
+    allRuns.push(...data.runs);
+    allMembers.push(...data.members);
+    allSecretaries.push(...data.secretaries);
+  }
+
+  const tabState = readTabState(socket, self.workspace_id, self.tab_id);
+  const reg = tabState.translator;
+  const senderByTerminal = new Map(findLiveSenders(tabState, tabPanes).map(s => [s.terminal, s]));
+
+  const panes = tabPanes.map(p => {
+    const isSelf = p.pane_id === self.pane_id && p.terminal_id === self.terminal_id;
+    const sid = (isSelf && selfSessionId) ? selfSessionId : (panelSessionId(socket, p) ?? null);
+    let identity = null;
+    if (reg?.source === 'manual' && reg.pane === p.pane_id && (!reg.terminal || reg.terminal === p.terminal_id)) {
+      identity = { role: 'translator', source: 'manual', round: null, run: null, task: null };
+    }
+    if (!identity) {
+      const byPanel = allRuns.find(r => r.panel?.socket === socket && r.panel?.pane === p.pane_id &&
+        r.panel?.terminal === p.terminal_id && !r.panel?.closed);
+      if (byPanel) identity = { role: byPanel.role, source: 'hms', round: byPanel.round, run: byPanel.run, task: byPanel.task };
+    }
+    if (!identity && sid) {
+      const byRunSid = allRuns.find(r => nativeTool(r.actualTool || r.tool) === nativeTool(p.agent) && r.sessionId === sid);
+      if (byRunSid) identity = { role: byRunSid.role, source: 'hms', round: byRunSid.round, run: byRunSid.run, task: byRunSid.task };
+    }
+    if (!identity && sid) {
+      const byMember = allMembers.find(m => nativeTool(m.tool) === nativeTool(p.agent) && m.sessionId === sid && m.role);
+      if (byMember) identity = { role: byMember.role, source: 'hms', round: byMember.round, run: null, task: null };
+    }
+    if (!identity && sid) {
+      const bySec = allSecretaries.find(s => nativeTool(s.tool) === nativeTool(p.agent) && s.sessionId === sid);
+      if (bySec) identity = { role: 'secretary', source: 'hms', round: bySec.round, run: null, task: null };
+    }
+    if (!identity && reg && reg.pane === p.pane_id && (!reg.terminal || reg.terminal === p.terminal_id)) {
+      identity = { role: 'translator', source: reg.source || 'manual', round: reg.round ?? null, run: reg.run ?? null, task: null };
+    }
+    if (!identity && p.name) {
+      const m = SINGLETON_NAME_RE.exec(p.name);
+      if (m) identity = { role: m[1], source: 'hms', round: null, run: null, task: null };
+    }
+    identity ??= { role: null, source: 'unregistered', round: null, run: null, task: null };
+    const sender = senderByTerminal.get(p.terminal_id);
+    const cwd = p.foreground_cwd || p.cwd || null;
+    const label = identity.role || p.name || (cwd ? path.basename(cwd) : null) || p.agent;
+    return {
+      pane: p.pane_id, terminal: p.terminal_id, self: isSelf,
+      role: identity.role, roleLabel: identity.role ? (ROLE_USE[identity.role] ?? identity.role) : null,
+      label, source: identity.source, round: identity.round, run: identity.run, task: identity.task,
+      tool: p.agent, status: p.agent_status ?? 'unknown', sessionId: sid, name: p.name ?? null,
+      senderNum: sender?.num ?? null, senderStatus: sender?.status ?? null, cwd,
+    };
+  });
+
+  const translators = panes.filter(p => p.role === 'translator');
+  const regLive = reg && translators.find(p => p.pane === reg.pane && (!reg.terminal || p.terminal === reg.terminal));
+  const translator = regLive ?? (translators.length === 1 ? translators[0] : null);
+  const translatorConflict = !translator && translators.length > 1;
+  const paneByTerminal = new Map(panes.map(p => [p.terminal, p]));
+  const senders = findLiveSenders(tabState, tabPanes).map(s => {
+    const live = paneByTerminal.get(s.terminal);
+    return {
+      ...s,
+      role: live?.role ?? s.role ?? null,
+      label: s.label || live?.label || s.role || live?.tool || s.tool,
+      tool: live?.tool ?? s.tool,
+      agentStatus: live?.status ?? 'unknown',
+    };
+  });
+
+  return {
+    herdrSession, herdrSocket: socket, workspace: self.workspace_id, tab: self.tab_id,
+    self: self.pane_id, selfTerminal: self.terminal_id,
+    translator, translators, translatorConflict, panes, senders,
+  };
+}
+
+function cmdTab(o) {
+  out(inspectTab(o));
 }
 
 function singletonName(roundId, role, config) {
@@ -1210,12 +1394,30 @@ function cmdSpawn(o) {
   const { snap } = snapshotFrom(o, projectRoot(o));
   requireDevelopmentApproval(snap, role);
   if (o.fresh) need(o, 'cwd');
-  const launch = launchSnapshot(snap, role, o);
-  const r = roleOf(launch, role, 'herdr', o.fresh);
   const startTimeout = Number(o.startTimeout ?? 60000);
   if (!Number.isFinite(startTimeout) || startTimeout < 0) throw new Error('--start-timeout 需要非负毫秒数');
   const record = recordPath(snap);
-  const { socket, live: parent, sessionId: senderId } = senderPanel(o);
+  let caller;
+  if (role === 'translator') {
+    caller = senderPanel(o);
+    const manual = findLiveManualTranslator(caller.socket, caller.live.workspace_id, caller.live.tab_id);
+    if (manual) {
+      const sessionId = panelSessionId(caller.socket, manual) ?? null;
+      out({
+        role, task: o.task, run: null, name: manual.name ?? null, pane: manual.pane_id,
+        workspace: caller.live.workspace_id, tab: caller.live.tab_id, herdrSocket: caller.socket,
+        cwd: manual.foreground_cwd || manual.cwd || process.cwd(), tool: manual.agent,
+        model: null, effort: null, record, reused: true, borrowed: true,
+        delivered: true, recorded: false, sessionId,
+        address: panelAddress(caller.socket, manual, false),
+        note: '复用同标签页已登记的手动翻译者面板（借用面板，HMS 不自动关闭）',
+      });
+      return;
+    }
+  }
+  const launch = launchSnapshot(snap, role, o);
+  const r = roleOf(launch, role, 'herdr', o.fresh);
+  const { socket, live: parent, sessionId: senderId } = caller ?? senderPanel(o);
   const singleton = !o.fresh && singletonRole(snap.mode, role);
   const name = singleton ? singletonName(snap.roundId, role, r) : (o.name ?? `hms-${crypto.randomUUID().slice(0, 8)}`);
   if (!NAME_RE.test(name)) throw new Error('面板名须匹配 [a-z][a-z0-9_-]{0,31}');
@@ -1293,6 +1495,13 @@ function cmdSpawn(o) {
       startup: 'started', sessionId: member?.sessionId, actualTool: member?.tool, panel: panelData(socket, agent, member?.sessionId),
     });
     if (!recorded) report.note = '首条任务已开始，待核实原生会话 ID 后用 record add --run 补登';
+  }
+  if (role === 'translator') {
+    const sameTab = agentList(socket).filter(p => p.workspace_id === parent.workspace_id && p.tab_id === parent.tab_id);
+    registerTabTranslator(socket, parent.workspace_id, parent.tab_id, {
+      pane, terminal: agent.terminal_id, tool: agent.agent, sessionId: sessionId ?? null,
+      source: 'hms', round: team?.id ?? null, run: run?.id ?? null, registeredAt: nowIso(),
+    }, { replace: true, livePanes: sameTab });
   }
   out({ ...report, address: managementAddress(), sessionId: sessionId ?? null, recorded });
 }
@@ -1447,6 +1656,9 @@ function cmdClose(o) {
   }
   if (['working', 'blocked'].includes(live.agent_status) && !o.force) throw new Error(`agent 状态为 ${live.agent_status}，保留面板；处理完本回合后再关闭`);
   herdr(['pane', 'close', live.pane_id], { socket });
+  if (live.workspace_id && live.tab_id) {
+    clearTabTranslator(socket, live.workspace_id, live.tab_id, { pane: live.pane_id, terminal: live.terminal_id });
+  }
   if (ref.project) store.closePanel(ref.project, panelData(socket, live));
   out({ closed: live.pane_id });
 }
@@ -1609,9 +1821,17 @@ function cmdRecover(o) {
 }
 
 function developmentProblems(snap) {
-  const names = snap.scoped ? snap.required : Object.keys(snap.roles);
-  const issues = names.flatMap(n => snap.roles[n] ? checkRole(n, snap.roles[n], snap.tools, snap.host).map(p => `${n}: ${p}`)
-    : [`本轮需要 ${n}，请用 $herdr-setup 补这一行的 CLI 和模型，或用 --set 指定本轮配置`]);
+  const names = snap.scoped
+    ? snap.required
+    : [...new Set([...Object.keys(snap.roles), ...(snap.translatorNeeded ? ['translator'] : [])])];
+  const issues = names.flatMap(n => {
+    if (n === 'translator' && snap.borrowedTranslator && snap.roles.translator?.enabled !== false) return [];
+    if (snap.roles[n]) return checkRole(n, snap.roles[n], snap.tools, snap.host).map(p => `${n}: ${p}`);
+    if (n === 'translator') {
+      return ['本轮需要 translator，请用 $herdr-setup 补这一行的 CLI 和模型、用 --set 指定本轮配置，或在当前标签页手动打开面板并引用 $herdr-translator'];
+    }
+    return [`本轮需要 ${n}，请用 $herdr-setup 补这一行的 CLI 和模型，或用 --set 指定本轮配置`];
+  });
   if (snap.mode === 'complex' && names.some(n => DEVELOPMENT_ROLES.has(n) && snap.roles[n]?.enabled !== false)
       && (!snap.roles.pm || snap.roles.pm.enabled === false || snap.roles.pm.carrier !== 'herdr')) {
     issues.unshift('团队开发需要一个已配置的显式 PM。请补 pm 的工具、模型和等级');
@@ -1715,6 +1935,8 @@ const HELP = `hms — Herdr 角色调度
   record update --context C [--mode complex] [--set ...] [--on a,b] [--off a,b] [--confirmed 用户答复]
   record add --context C --role ROLE --tool T --session-id ID [--run RUN --model M --effort E]
   where [--herdr-session NAME] [--parent PANE或地址] [--session-id ID]
+  tab [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--round R | --context C] [--project DIR]
+                                                        查看当前标签页的存活面板与身份（合并 SQLite 与手动登记）
   spawn ROLE --context C --task ID --prompt 正文 [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--fresh --cwd DIR] [--route-from ROLE]
   prompt PANE或地址 --prompt 正文 [--herdr-session NAME]
   native ROLE --context C --caller 宿主工具 [--caller-model M] --task ID --prompt 正文 [--cwd DIR]
@@ -1738,7 +1960,7 @@ export function main(argv) {
     o.legacyPrototype = o._[1] === 'wayfinder' && o.routeFrom !== undefined;
     o._[1] = o.legacyPrototype ? 'prototype' : currentRole(o._[1]);
   }
-  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, spawn: cmdSpawn, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
+  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, tab: cmdTab, spawn: cmdSpawn, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
   if (!cmd || o.help || cmd === 'help') return out(HELP);
   if (cmd === 'config') {
     const project = o.context ? snapshotFrom(o, projectRoot(o)).snap.project : projectRoot(o);
