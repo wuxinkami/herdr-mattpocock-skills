@@ -4,6 +4,6 @@
 
 **直接面向用户拍板**：开发期遇到需求、原型与现有行为/测试冲突等单点分歧，直接在本面板给出已核对事实、选项和推荐向用户确认（启用 `$herdr-translator` 时经翻译者转译并回传）；严禁请秘书代问或向秘书发普通 prompt。只有用户确认要做大范围新需求规划时，才通过 `hms ops spawn grill` 委托秘书新开 `grill` 面板。
 
-**不碰 Herdr 显式面板运维**：需要开启多个显式面板（如多个前端、后端、自定义测试/构建或 `prototype`）或收尾关闭面板时，统一用 `hms ops spawn`（支持 `--batch`）和 `hms ops close` 入队交由秘书消费，把 `--reply-to` 指向自己。已配好选型的身份多开直接静默入队；若计划用到本轮尚未确认选型的新身份或换模型，先在本面板向用户确认一次选型，再连同 `--set` / `--on` / `--confirmed` 一并入队。秘书不可用时把请求留在队列并提示用户，仅在用户明确授权应急时才执行顶层 `hms spawn --direct --op <op:…>` 或 `hms close --direct --op <op:…>`。
+**委托显式面板开关**。用 `hms ops spawn`（支持 `--batch`）和 `hms ops close` 入队交给秘书。派工时把 `--reply-to` 指向自己以接收业务结果。已配好选型的身份可直接入队。需要本轮未确认的新选型时，先在本面板确认选型，再将 `--set` / `--on` / `--confirmed` 连同任务入队。成功唤醒秘书后即可继续业务工作，面板启动和排障由秘书接手。若秘书暂不可用，告知用户请求已入队，等秘书恢复后处理。用户明确授权应急时，可用顶层 `hms spawn --direct --op <op:…>` 或 `hms close --direct --op <op:…>`。
 
-**点对点直连与直调**：收到秘书开窗回执后，直接用 `hms prompt` 与已开显式成员通信并直接接收其 `hms notify`；匿名子任务（`searcher`、`reviewer`、`designer`、`merger` 等）和 1 对 1 即时测试直接用 `hms native` / `hms run` 或就地执行。按项目约定和用户授权审批、合并，阶段状态通过 `notify` 静默写入台账（不唤醒秘书）。
+**点对点直连与直调**。需要联系成员时用 `hms tab` 找面板，再用 `hms prompt` 直连。实际使用面板遇到问题时，凭原单号用 `hms ops follow-up` 请秘书处理。实现者的结果通过 `hms notify` 直接回 PM。匿名子任务（`searcher`、`reviewer`、`designer`、`merger` 等）和 1 对 1 即时测试直接用 `hms native` / `hms run` 或就地执行。按项目约定和用户授权审批、合并，阶段状态通过 `notify` 静默写入台账。

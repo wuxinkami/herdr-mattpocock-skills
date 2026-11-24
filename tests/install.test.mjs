@@ -114,7 +114,7 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
   assert.ok(!fs.existsSync(path.join(profile, '.codex')));
 
   const config = read(configFile);
-  assert.deepEqual(statusLine(configFile), ['thread-id', 'current-dir', 'context-used']);
+  assert.deepEqual(statusLine(configFile), ['current-dir', 'thread-id', 'context-used']);
   for (const text of ['# Keep this file', '# Keep its note', '] # Keep the array note', '[features]\r\nfoo = true']) {
     assert.ok(config.includes(text), text);
   }
@@ -154,13 +154,17 @@ test('全局安装只配置用户目录，项目安装只写项目且继承用�
   run(['install', '--agent', 'codex', '-g'], { extraEnv: { CODEX_HOME: custom } });
   assert.ok(fs.existsSync(path.join(custom, 'hooks.json')));
 
+  put(userConfig, 'tui = { status_line = ["context-used", "thread-id"], status_line_use_colors = false }\n');
   const original = read(userConfig);
+  run(['install', '--agent=codex', '--global']);
+  assert.equal(read(userConfig), original);
+
   run(['install', '--target', 'agents,claude', '--project', project]);
   assert.ok(!fs.existsSync(path.join(project, '.codex')));
   const projectConfig = path.join(project, '.codex', 'config.toml');
   put(projectConfig, 'tui.status_line_use_colors = true\n');
   run(['install', '--target', 'codex', '--project', project]);
-  assert.deepEqual(statusLine(projectConfig), ['thread-id', 'context-used']);
+  assert.deepEqual(statusLine(projectConfig), ['context-used', 'thread-id']);
   assert.equal(read(userConfig), original);
   assert.ok(read(projectConfig).includes('tui.status_line_use_colors = true'));
 });
@@ -171,7 +175,7 @@ test('重新安装会用用户状态栏补全旧项目的 thread-id 数组', t =
   const projectDir = path.join(project, '.codex');
   const projectConfig = path.join(projectDir, 'config.toml');
   const items = ['model-with-reasoning', 'context-remaining', 'current-dir', 'git-branch', 'context-used', 'run-state',
-    'context-window-size', 'total-input-tokens', 'total-output-tokens', 'fast-mode', 'task-progress'];
+    'context-window-size', 'total-input-tokens', 'total-output-tokens', 'fast-mode', 'task-progress', 'thread-id'];
   const userText = `[tui]\nstatus_line = ${JSON.stringify(items)}\n`;
   const old = '[tui]\nstatus_line = [\n  "thread-id", # Keep this note\n]\nstatus_line_use_colors = false\n';
   put(userConfig, userText);
@@ -179,7 +183,7 @@ test('重新安装会用用户状态栏补全旧项目的 thread-id 数组', t =
   for (const extraEnv of [{}, { CODEX_HOME: projectDir }]) {
     put(projectConfig, old);
     run(args, { extraEnv });
-    assert.deepEqual(statusLine(projectConfig), ['thread-id', ...items]);
+    assert.deepEqual(statusLine(projectConfig), items);
     const updated = read(projectConfig);
     assert.ok(updated.includes('# Keep this note\n'));
     assert.ok(updated.includes('status_line_use_colors = false\n'));

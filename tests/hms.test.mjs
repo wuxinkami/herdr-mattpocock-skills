@@ -508,7 +508,7 @@ test('Herdr 未上报 ID 时，Codex 状态栏与 Claude 面板的原生进程�
     f.env.HMS_TEST_CHILD_AGENT = agent;
     f.env.HMS_TEST_NO_HERDR_ID = '1';
     if (agent === 'codex') {
-      f.env.HMS_TEST_CODEX_FOOTER = `  ${uuid} · gpt-test\n  status`;
+      f.env.HMS_TEST_CODEX_FOOTER = `  gpt-test · Context 71% left · ${uuid}\n  status`;
     } else {
       f.env.CLAUDE_CONFIG_DIR = path.join(f.dir, 'claude');
       f.env.HMS_TEST_CHILD_PID = String(process.pid);
@@ -1152,13 +1152,14 @@ test('重启后秘书恢复 Codex 和 Claude 的未完工会话，原回报地�
 test('手动 Codex 的启动 hook 和 HMS 从实时状态栏核对自身，在共享 app-server 下也只在自己的标签页分屏', t => {
   const mainThread = '01a10000-0000-7000-8000-000000000001';
   const defaultThread = '01a10000-0000-7000-8000-000000000002';
-  const footer = id => `› Ask Codex to do anything\n\n  ${id} · Context 71% left\n  ← for agents · ? for shortcuts`;
+  const footer = (...fields) => `› Ask Codex to do anything\n\n  ${fields.join(' · ')}\n  ← for agents · ? for shortcuts`;
+  const defaultFooter = footer('gpt-test', defaultThread, 'Context 71% left');
   const codex = { pane_id: 'w1:p4', workspace_id: 'w1', agent: 'codex', agent_status: 'idle' };
   const f = multiSessionFixture(t, { sessions: {
     default: { panes: [{ ...codex, tab_id: 'w1:t4', terminal_id: 'term-default',
-      agent_session: { value: mainThread }, visible: footer(defaultThread) }] },
+      agent_session: { value: mainThread }, visible: defaultFooter }] },
     main: { panes: [{ ...codex, tab_id: 'w1:t9', terminal_id: 'term-main',
-      agent_session: { value: defaultThread }, visible: footer(mainThread) }] },
+      agent_session: { value: defaultThread }, visible: footer(mainThread, 'gpt-test', 'Context 71% left') }] },
   } });
   const env = { CODEX_THREAD_ID: mainThread, HERDR_SOCKET_PATH: f.sockets.default,
     HERDR_SESSION: 'default', HERDR_PANE_ID: 'w1:p4', HERDR_TAB_ID: 'w1:t4' };
@@ -1190,8 +1191,8 @@ test('手动 Codex 的启动 hook 和 HMS 从实时状态栏核对自身，在�
   assert.match(f.run(spawn, { expected: 1, env }).stderr, /匹配多个 Herdr 面板/);
   assert.deepEqual(f.run([], { script, input: hookInput, env }), {});
   f.mutateState(s => {
-    s.sessions.default.panes[0].visible = `${mainThread}\n${footer(defaultThread)}`;
-    s.sessions.main.panes[0].visible = footer(`${mainThread.slice(0, 29)}...`);
+    s.sessions.default.panes[0].visible = `${mainThread}\n${defaultFooter}`;
+    s.sessions.main.panes[0].visible = footer('gpt-test', `${mainThread.slice(0, 29)}...`);
   });
   assert.match(f.run([...spawn, '--herdr-session', 'default', '--parent', 'w1:p4'], { expected: 1, env }).stderr, /状态栏未显示本线程的完整 ID/);
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
@@ -1545,7 +1546,7 @@ test('强制同标签页分屏，兼容旧 place=tab，拒绝 --place tab，sing
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
 });
 
-test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基准配置差量并防延迟误关新任务', t => {
+test('hms ops 批量委托、业务回报直达、按原单报障及延迟关窗保护', t => {
   const secretary = { pane_id: 'w1:p4', workspace_id: 'w1', tab_id: 'w1:t4', terminal_id: 'term-sec',
     agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-thread' }, matchCaller: true };
   const f = multiSessionFixture(t, {
@@ -1595,14 +1596,12 @@ test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基�
   // 非秘书执行 ops drain 必须被拦。
   assert.match(f.run(['ops', 'drain', '--round', team.round], { env: pmEnv, expected: 1 }).stderr, /由秘书队列统一消费/);
 
-  // 秘书消费队列：自动更新 context、锁定绝对 cwd、原样直投长正文、汇报直绑 PM，并回传一份 HMS_OPS_RESULT 给 PM。
+  // 秘书消费队列后在自己的命令输出拿到运维结果，任务正文照原样投递。
   f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
   const drained = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
   assert.equal(drained.processed, 3);
   assert.notEqual(drained.context, team.context);
-  assert.equal(drained.receipts.length, 1);
-  assert.equal(drained.receipts[0].to, pm.pane);
-  assert.equal(drained.receipts[0].delivered, true);
+  assert.deepEqual(drained.receipts, []);
 
   const [beRes, feRes, qaRes] = drained.results.map(r => r.result);
   assert.deepEqual([beRes.cwd, feRes.cwd, qaRes.cwd], [wtBe, wtFe, wtTest]);
@@ -1613,6 +1612,7 @@ test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基�
   const beNotified = f.run(['notify', '--to', beNotifyTo, '--task', 'be-1', '--role', 'backend', '--status', 'completed', '--summary', '接口完成'], { env: pmEnv });
   assert.equal(beNotified.delivered, true);
   assert.equal(beNotified.to, pm.pane);
+  assert.match(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), /HERDR_RESULT[\s\S]*接口完成/);
   // 秘书面板仍只有当初那 1 条 HMS_OPS 唤醒，未被实现者回报打扰。
   assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts.length, 1);
 
@@ -1627,11 +1627,24 @@ test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基�
   const conflictDrain = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
   assert.equal(conflictDrain.results[0].status, 'failed');
   assert.match(conflictDrain.results[0].error, /冲突变更/);
-  assert.equal(f.run(['ops', 'status', stale.ops[0].op], { env: secEnv }).status, 'failed');
+  const failedOp = stale.ops[0].op;
+  const failedRecord = f.run(['ops', 'status', failedOp], { env: secEnv });
+  assert.equal(failedRecord.status, 'failed');
 
-  // 正常经 ops close 关闭 frontend；但若单例 PM 面板已开始新任务，延迟 ops close 必须拒绝误关。
+  // 实际使用时发现开窗失败，PM 按原单通知秘书，失败记录继续可查。
   f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pm.pane; }); });
-  f.run(['ops', 'close', feRes.address, '--round', team.round, '--secretary', secAddr], { env: pmEnv });
+  const problem = '验收时没有找到测试面板';
+  const followUp = f.run(['ops', 'follow-up', failedOp, '--reason', problem], { env: pmEnv });
+  assert.deepEqual(followUp, { round: team.round, op: failedOp, notifiedSecretary: true, secretaryPane: 'w1:p4' });
+  const followUpPrompt = f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts.at(-1);
+  assert.ok(followUpPrompt.includes(`action=follow-up count=1 ops=${failedOp}`));
+  assert.ok(followUpPrompt.includes(`ops status ${failedOp}`));
+  assert.ok(followUpPrompt.includes(problem));
+  assert.deepEqual(f.run(['ops', 'status', failedOp], { env: pmEnv }), failedRecord);
+
+  // 业务收尾时按原开窗单号取得管理地址。延迟的关窗委托仍会保护已经复用的面板。
+  const feAddress = f.run(['ops', 'status', queued.ops[1].op], { env: pmEnv }).result.address;
+  f.run(['ops', 'close', feAddress, '--round', team.round, '--secretary', secAddr], { env: pmEnv });
   f.run(['ops', 'close', pm.address, '--round', team.round, '--secretary', secAddr], { env: pmEnv });
   f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === 'w1:p4'; }); });
   // 在消费关闭队列前，先在单例 PM 面板上派一个新任务，验证延迟关闭不会误杀新任务。
@@ -1643,6 +1656,7 @@ test('hms ops 批量队列短单号原样直投、锁定绝对 cwd、合并基�
   assert.equal(closeDrain.results[1].status, 'failed');
   assert.match(closeDrain.results[1].error, /已开始更新的任务/);
   assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).closed, false);
+  assert.ok(!f.calls().some(c => c.args[0] === 'agent' && c.args[1] === 'prompt' && c.args[3]?.startsWith('HMS_OPS_RESULT ')));
 });
 
 test('CLI 硬护栏拦截非秘书直接 spawn/close 与对秘书普通 prompt，严格解析 --direct 且静默回报不进 pendingReports', t => {
@@ -1695,7 +1709,8 @@ test('CLI 硬护栏拦截非秘书直接 spawn/close 与对秘书普通 prompt�
   });
   const blockedQueue = f.run(['ops', 'spawn', 'frontend', '--context', team.context, '--task', 'ui-2', '--prompt', '等秘书恢复', '--secretary', secAddr], { env: pmEnv });
   assert.equal(blockedQueue.notifiedSecretary, false);
-  assert.match(blockedQueue.note, /--direct/);
+  assert.equal(blockedQueue.reason, 'secretary_blocked');
+  assert.match(blockedQueue.note, /已入队.*暂未唤醒秘书/);
   assert.equal(f.run(['ops', 'status', blockedQueue.ops[0].op], { env: pmEnv }).status, 'pending');
 
   // 仅当用户明确授权传 --direct 时，应急直关放行；附 --op 可同步结单避免秘书恢复后重关。
@@ -1761,7 +1776,7 @@ test('队列原子批量校验、差量自重试不冲突、重启重绑待办�
   assert.equal(d2.results[0].result.run, firstRun);
   assert.equal(d2.results[0].result.recoveredRun, true);
 
-  // 3. 重启恢复后，未消费的 ops_queue 自动重绑到新 PM 面板，消费回执与新成员 notify 均指向新 PM。
+  // 3. 重启恢复后，未消费的 ops_queue 自动将新成员的业务回报绑到新 PM 面板。
   const sec = { pane_id: 'w1:p4', workspace_id: 'w1', tab_id: 'w1:t4', terminal_id: 'old-sec',
     agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-thread' }, matchCaller: true };
   const pmCfg = { tool: 'codex', model: 'pm-m', effort: 'high', carrier: 'herdr' };
@@ -1797,8 +1812,7 @@ test('队列原子批量校验、差量自重试不冲突、重启重绑待办�
   const drainedAfterRestart = mf.run(['ops', 'drain', '--round', team.round], { env: resumedSecEnv });
   assert.equal(drainedAfterRestart.results[0].status, 'completed');
   assert.equal(drainedAfterRestart.results[0].result.replyTo, resumedPmPane);
-  assert.equal(drainedAfterRestart.receipts[0].to, resumedPmPane);
-  assert.equal(drainedAfterRestart.receipts[0].delivered, true);
+  assert.deepEqual(drainedAfterRestart.receipts, []);
 });
 
 test('队列 request-id 幂等去重，delivered: true, recorded: false 重试认回原 run 不重复开 PM', t => {

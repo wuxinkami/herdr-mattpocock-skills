@@ -29,12 +29,12 @@ Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次�
 
 ## Codex 安装
 
-选择 `codex` 时，安装器向对应目录的 `hooks.json` 加入 HMS `SessionStart`，并在 `config.toml` 的状态栏首项加入 `thread-id`。已有 hooks 和状态栏条目随配置保留。
+选择 `codex` 时，安装器向对应目录的 `hooks.json` 加入 HMS `SessionStart`，并在 `config.toml` 的状态栏缺少 `thread-id` 时补上该字段。已有 hooks 和状态栏条目的顺序随配置保留。
 
 - 项目安装使用项目的 `.codex/`。
 - 全局安装使用 `~/.codex/`，Windows 使用 `%USERPROFILE%\.codex\`。设置 `CODEX_HOME` 时以该目录为准。
-- 项目未设置 `tui.status_line` 或数组只有 `thread-id` 时，安装器复制用户的状态栏设置，将 `thread-id` 放在首项。若 `CODEX_HOME` 指向当前项目的 `.codex/`，则从用户默认目录读取。项目已有其他状态栏项时保留项目自己的列表。
+- 项目未设置 `tui.status_line` 或数组只有 `thread-id` 时，安装器继承用户状态栏的顺序。若 `CODEX_HOME` 指向当前项目的 `.codex/`，则从用户默认目录读取。项目已有其他状态栏项时保留项目自己的列表。
 
-重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。Hook 在首个回合把 Herdr 坐标交给模型。共享 app-server 下，`hms where` 和 `hms spawn` 使用状态栏完整线程 ID 实时核对面板。 [Codex hook 文档](https://developers.openai.com/codex/hooks/)
+重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。Hook 在首个回合把 Herdr 坐标交给模型。共享 app-server 下，HMS 用状态栏完整线程 ID 实时核对面板，`thread-id` 可放在任意位置。 [Codex hook 文档](https://developers.openai.com/codex/hooks/)
 
 再次安装会更新同一条 HMS hook。`status` 可检查登记情况。卸载时会移除安装器登记的 HMS hook。

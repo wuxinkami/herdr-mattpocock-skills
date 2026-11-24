@@ -576,10 +576,11 @@ function dispatchPrompt(snap, { context, role, task, parent, self, secretary, re
   if (cwd) lines.push(`本任务工作目录：${cwd}`);
   const id = context.startsWith('ctx:') ? context : saveContext(snap);
   if (role === 'pm') {
-    const opsFlags = [`--context ${id}`, ...(secretary ? [`--secretary ${secretary}`] : []), ...(self ? [`--reply-to ${self}`] : [])].join(' ');
+    const opsFlags = [`--context ${id}`, ...(secretary ? [`--secretary ${secretary}`] : [])].join(' ');
     lines.push(
       `显式面板的开/关运维统一委托秘书队列消费，不直接操作 Herdr 开关窗：用 ${hms} ops spawn / ${hms} ops close，沿用参数：`,
       opsFlags,
+      `派工时用 ${self ? `--reply-to ${self}` : '--reply-to <本面板地址>'} 接收新成员的业务回报。`,
       `仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…> 或 ${hms} close --direct --op <op:…>。`,
     );
     lines.push(`匿名子任务和 1 对 1 即时测试可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）或就地执行；与已开显式面板直接用 ${hms} prompt 点对点通信。`);
@@ -589,7 +590,7 @@ function dispatchPrompt(snap, { context, role, task, parent, self, secretary, re
     lines.push(
       `显式面板的开/关运维统一委托秘书队列消费，不直接操作 Herdr 开关窗：用 ${hms} ops spawn / ${hms} ops close，基础参数：`,
       baseFlags,
-      `交接唯一 PM 用 --reply-to secretary；开子面板需回传本面板时才附 ${self ? `--reply-to ${self}` : '--reply-to <本面板地址>'}。仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…>。`,
+      `交接唯一 PM 用 --reply-to secretary。用 ${self ? `--reply-to ${self}` : '--reply-to <本面板地址>'} 可显式接收子面板的业务回报。仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…>。`,
     );
     lines.push(`匿名子任务可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）执行。`);
     lines.push(`仅在需要调度命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
@@ -775,8 +776,9 @@ function claudePanelSession(socket, pane) {
   if (ids.size === 1) return ids.values().next().value;
 }
 
-function codexStatusFields(visible) {
-  return visible?.split(/\r?\n/).map(line => line.trim().split(' · ')) ?? [];
+function codexStatusThreadIds(visible) {
+  const fields = (visible ?? '').split(/\r?\n| · /).map(field => field.trim());
+  return new Set(fields.filter(field => SESSION_UUID_RE.test(field)));
 }
 
 function dstPanelSession(socket, pane) {
@@ -828,7 +830,7 @@ export function findCodexPanel(threadId) {
     for (const live of agents) {
       if (live.agent !== 'codex') continue;
       const { raw } = query(['pane', 'read', live.pane_id, '--source', 'visible', '--lines', '2'], socket);
-      if (!codexStatusFields(raw).some(fields => fields.includes(threadId))) continue;
+      if (!codexStatusThreadIds(raw).has(threadId)) continue;
       if (match) {
         throw new Error(`Codex 线程 ${threadId} 匹配多个 Herdr 面板（${match.herdrSession}/${match.live.pane_id}、${name}/${live.pane_id}）`);
       }
@@ -940,7 +942,7 @@ export function senderPanel(o) {
     return caller;
   }
   if (SESSION_UUID_RE.test(process.env.CODEX_THREAD_ID ?? '')) {
-    throw new Error('无法确认发起面板：Herdr 可见的 Codex 状态栏未显示本线程的完整 ID。请在当前 Codex 的 /statusline 启用 thread-id 并移到最前，确认面板足够宽，重试 hms where');
+    throw new Error('无法确认发起面板：Herdr 可见的 Codex 状态栏未显示本线程的完整 ID。请在当前 Codex 的 /statusline 启用 thread-id，确保完整显示后重试 hms where');
   }
   const inherited = process.env.HERDR_SOCKET_PATH ?? process.env.HERDR_SESSION;
   throw new Error(`无法确认发起面板${inherited ? `（进程继承 ${inherited}，面板 ${process.env.HERDR_PANE_ID ?? '未知'}）` : ''}。请用 --herdr-session <名称> --parent <面板 ID>，或传入带 socket 的 --parent 地址`);
@@ -1110,7 +1112,7 @@ function agentMetadata(a, sessionId = reportedSessionId(a)) {
 export function panelSessionId(socket, agent) {
   if (agent.agent === 'codex') {
     const visible = herdr(['pane', 'read', agent.pane_id, '--source', 'visible', '--lines', '2'], { socket, allowFail: true })?.raw;
-    const ids = new Set(codexStatusFields(visible).map(([first]) => first).filter(field => SESSION_UUID_RE.test(field)));
+    const ids = codexStatusThreadIds(visible);
     if (ids.size === 1) return ids.values().next().value;
   }
   const id = reportedSessionId(agent);
@@ -2158,14 +2160,10 @@ function applyConfigDeltaToRound(team, delta) {
   return reference.context;
 }
 
-function notifyOpsWake(team, ops, requester, action, explicitSecretary) {
-  const pending = ops.filter(op => op.status === 'pending');
-  if (!pending.length) return { notified: false, reason: 'no_pending_ops' };
-  const sec = findLiveSecretaryPanel(team, requester?.socket, explicitSecretary);
+function notifySecretary(team, senderSocket, line, explicitSecretary) {
+  const sec = findLiveSecretaryPanel(team, senderSocket, explicitSecretary);
   if (!sec) return { notified: false, reason: 'secretary_offline' };
   if (sec.live.agent_status === 'blocked') return { notified: false, reason: 'secretary_blocked', secretaryPane: sec.live.pane_id };
-  const from = `${requester?.role ?? requester?.tool ?? 'member'}(${requester?.pane ?? 'unknown'})`;
-  const line = `HMS_OPS round=${team.id} action=${action} count=${pending.length} ops=${pending.map(x => x.id).join(',')} from=${from} — 执行：node ${shellQuote(HMS)} ops drain --round ${team.id} --project ${shellQuote(team.project)}`;
   try {
     herdr(['agent', 'prompt', sec.live.pane_id, line], { socket: sec.socket, timeout: 5000 });
     return { notified: true, secretaryPane: sec.live.pane_id };
@@ -2174,41 +2172,12 @@ function notifyOpsWake(team, ops, requester, action, explicitSecretary) {
   }
 }
 
-function sendOpsReceipts(team, executed, latestContext) {
-  const groups = new Map();
-  for (const item of executed) {
-    const req = item.requester;
-    if (!req?.socket || !req?.pane) continue;
-    if (isSecretaryIdentity(team, req.tool, req.sessionId ?? req.session)) continue;
-    const key = `${req.socket}\0${req.pane}\0${req.terminal ?? ''}`;
-    const list = groups.get(key) ?? { req, items: [] };
-    list.items.push({
-      op: item.op, action: item.action, status: item.status,
-      ...(item.result ? {
-        role: item.result.role, task: item.result.task, pane: item.result.pane,
-        address: item.result.address, run: item.result.run, closed: item.result.closed,
-        delivered: item.result.delivered, recorded: item.result.recorded, note: item.result.note,
-      } : {}),
-      ...(item.error ? { error: item.error } : {}),
-    });
-    groups.set(key, list);
-  }
-  const receipts = [];
-  for (const { req, items } of groups.values()) {
-    const text = `HMS_OPS_RESULT round=${team.id} context=${latestContext} items=${JSON.stringify(items)}`;
-    try {
-      const live = panelTarget(req.socket, { bound: true, pane: req.pane, terminal: req.terminal, tool: req.tool });
-      if (live.agent_status === 'blocked') {
-        receipts.push({ to: req.pane, delivered: false, reason: 'requester_blocked' });
-        continue;
-      }
-      herdr(['agent', 'prompt', live.pane_id, text], { socket: req.socket, timeout: 5000 });
-      receipts.push({ to: live.pane_id, delivered: true, count: items.length });
-    } catch (err) {
-      receipts.push({ to: req.pane, delivered: false, reason: err.message });
-    }
-  }
-  return receipts;
+function notifyOpsWake(team, ops, requester, action, explicitSecretary) {
+  const pending = ops.filter(op => op.status === 'pending');
+  if (!pending.length) return { notified: false, reason: 'no_pending_ops' };
+  const from = `${requester.role ?? requester.tool ?? 'member'}(${requester.pane})`;
+  const line = `HMS_OPS round=${team.id} action=${action} count=${pending.length} ops=${pending.map(x => x.id).join(',')} from=${from} — 执行：node ${shellQuote(HMS)} ops drain --round ${team.id} --project ${shellQuote(team.project)}`;
+  return notifySecretary(team, requester.socket, line, explicitSecretary);
 }
 
 function cmdOpsSpawn(o) {
@@ -2322,7 +2291,7 @@ function cmdOpsSpawn(o) {
     notifiedSecretary: wake.notified,
     ...(wake.secretaryPane ? { secretaryPane: wake.secretaryPane } : {}),
     ...(!wake.notified && wake.reason !== 'no_pending_ops' ? {
-      note: '秘书面板暂不可用或等待交互，请求已留在队列；请提示用户处理秘书，或取得用户明确授权后执行顶层 hms spawn --direct --op <op:…> 应急',
+      note: '请求已入队，暂未唤醒秘书。请告知用户，由秘书恢复后处理。',
       reason: wake.reason,
     } : {}),
   });
@@ -2409,7 +2378,7 @@ function cmdOpsClose(o) {
     notifiedSecretary: wake.notified,
     ...(wake.secretaryPane ? { secretaryPane: wake.secretaryPane } : {}),
     ...(!wake.notified && wake.reason !== 'no_pending_ops' ? {
-      note: '秘书面板暂不可用或等待交互，关闭请求已留在队列；请提示用户处理秘书，或取得用户明确授权后执行顶层 hms close --direct --op <op:…> 应急',
+      note: '关闭请求已入队，暂未唤醒秘书。请告知用户，由秘书恢复后处理。',
       reason: wake.reason,
     } : {}),
   });
@@ -2450,8 +2419,7 @@ function cmdOpsDrain(o, { singleOpId = null } = {}) {
   for (const candidate of candidates) {
     if (candidate.round !== team.id) throw new Error(`队列请求 ${candidate.id} 不属于轮次 ${team.id}`);
     if (candidate.status === 'completed') {
-      const liveReq = rebindLivePanelData(team, candidate.requester, caller.socket);
-      executed.push({ op: candidate.id, action: candidate.action, status: 'completed', reused: true, requester: liveReq, result: candidate.result });
+      executed.push({ op: candidate.id, action: candidate.action, status: 'completed', reused: true, result: candidate.result });
       continue;
     }
     const claimed = store.claimOp(team.project, candidate.id, { retry, reclaimRunning });
@@ -2491,7 +2459,7 @@ function cmdOpsDrain(o, { singleOpId = null } = {}) {
         store.updateOp(team.project, claimed.id, {
           status, linkedRunId: result.run ?? claimed.linkedRunId ?? null, result, error: errMsg,
         });
-        executed.push({ op: claimed.id, action: 'spawn', status, requester: liveRequester, result, ...(errMsg ? { error: errMsg } : {}) });
+        executed.push({ op: claimed.id, action: 'spawn', status, result, ...(errMsg ? { error: errMsg } : {}) });
       } else if (claimed.action === 'close') {
         const p = claimed.payload;
         const closeRef = panelRef(p.target);
@@ -2506,7 +2474,7 @@ function cmdOpsDrain(o, { singleOpId = null } = {}) {
           { target: p.target, expectedRun: p.expectedRun, expectedTask: p.expectedTask, checkAuthority: false },
         );
         store.updateOp(team.project, claimed.id, { status: 'completed', result, error: null });
-        executed.push({ op: claimed.id, action: 'close', status: 'completed', requester: liveRequester, result });
+        executed.push({ op: claimed.id, action: 'close', status: 'completed', result });
       }
     } catch (err) {
       store.updateOp(team.project, claimed.id, {
@@ -2514,16 +2482,15 @@ function cmdOpsDrain(o, { singleOpId = null } = {}) {
         linkedRunId: err.run ?? claimed.linkedRunId ?? null,
         error: err.message,
       });
-      executed.push({ op: claimed.id, action: claimed.action, status: 'failed', requester: liveRequester, error: err.message });
+      executed.push({ op: claimed.id, action: claimed.action, status: 'failed', error: err.message });
     }
   }
 
   latestContext = store.getRound(team.project, team.id).context ?? latestContext;
-  const receipts = sendOpsReceipts(team, executed, latestContext);
   out({
     round: team.id, context: latestContext, processed: executed.length,
-    results: executed.map(({ requester: _, ...rest }) => rest),
-    receipts,
+    results: executed,
+    receipts: [],
   });
 }
 
@@ -2540,6 +2507,22 @@ function cmdOpsStatus(o) {
   out({ round: team.id, ops: store.listOps(team.project, team.id, { status: o.status }) });
 }
 
+function cmdOpsFollowUp(o) {
+  requireHerdr();
+  const opId = o._[2];
+  need({ op: opId }, 'op');
+  const project = projectRoot(o);
+  const op = store.getOp(project, opId);
+  if (!op) throw new Error(`找不到队列请求 ${opId}`);
+  const team = { ...store.getRound(project, op.round), project };
+  const caller = senderPanel(o);
+  const reason = oneLine(o.reason);
+  const from = `${caller.live.agent}(${caller.live.pane_id})`;
+  const line = `HMS_OPS round=${team.id} action=follow-up count=1 ops=${op.id} from=${from} — 使用面板时遇到问题，请秘书核对原单和面板。node ${shellQuote(HMS)} ops status ${op.id} --project ${shellQuote(project)}${reason ? `\n${reason}` : ''}`;
+  const wake = notifySecretary(team, caller.socket, line, o.secretary);
+  out({ round: team.id, op: op.id, notifiedSecretary: wake.notified, secretaryPane: wake.secretaryPane, reason: wake.reason });
+}
+
 function cmdOps(o) {
   const action = o._[1];
   if (action === 'spawn') return cmdOpsSpawn(o);
@@ -2551,7 +2534,8 @@ function cmdOps(o) {
     return cmdOpsDrain(o, { singleOpId: opId });
   }
   if (action === 'status') return cmdOpsStatus(o);
-  throw new Error('用法：hms ops spawn|close|drain|apply|status ...');
+  if (action === 'follow-up') return cmdOpsFollowUp(o);
+  throw new Error('用法：hms ops spawn|close|drain|apply|status|follow-up ...');
 }
 
 function selectRound(o) {
@@ -2723,7 +2707,7 @@ function cmdRecover(o) {
       });
     }
   }
-  // 同时重绑未完成队列请求里的 requester 与 replyTo，避免重启后回执或新成员回报指向旧面板。
+  // 同时重绑未完成队列请求里的 requester 和新成员的业务回报地址。
   for (const op of store.listOps(team.project, team.id)) {
     if (op.status === 'completed') continue;
     const rebind = entry => {
@@ -2868,9 +2852,10 @@ const HELP = `hms — Herdr 角色调度
   ops spawn ROLE --context C --task ID --prompt 正文 [--reply-to 地址|secretary] [--cwd DIR] [--fresh] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址]
   ops spawn --context C --batch [--reply-to 地址|secretary] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址] < items.json
   ops close 地址... [--round R | --context C] [--force] [--takeover] [--request-id ID] [--secretary 地址]
-  ops drain --round R [--op op:…] [--retry]             仅秘书消费待处理显式面板开/关队列并回传结果
+  ops drain --round R [--op op:…] [--retry]             仅秘书消费显式面板开/关队列，结果写入队列并在当前输出显示
   ops apply op:… [--round R]                            仅秘书按单号消费或重试指定队列请求
   ops status [op:…] --round R | --context C             查看显式面板运维队列状态
+  ops follow-up op:… [--reason 正文] [--secretary 地址]  实际使用遇到问题时，按原单号通知秘书处理
   prompt PANE或地址 --prompt 正文 [--herdr-session NAME]
   native ROLE --context C --caller 宿主工具 [--caller-model M] --task ID --prompt 正文 [--cwd DIR]
   run ROLE --context C --task ID --prompt 正文 [--cwd DIR] [--lock 目录]
