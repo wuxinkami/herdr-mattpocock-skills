@@ -123,40 +123,25 @@ export function clearTabTranslator(socket, workspace, tab, { pane, terminal } = 
   return result;
 }
 
-export function recordTabSender(socket, workspace, tab, sender, livePanes = []) {
-  const liveTerminals = new Set(livePanes.map(p => p.terminal_id).filter(Boolean));
-  const { result } = updateTabState(socket, workspace, tab, state => {
-    if (liveTerminals.size) {
-      for (const [term, item] of Object.entries(state.senders)) {
-        if (term !== sender.terminal && !liveTerminals.has(term) && !livePanes.some(p => p.pane_id === item.pane && p.terminal_id === item.terminal)) {
-          delete state.senders[term];
-        }
-      }
-    }
-    const existing = state.senders[sender.terminal];
-    const num = existing?.num ?? state.nextSenderNum++;
-    const updated = {
-      ...existing,
-      ...sender,
-      num,
-    };
-    state.senders[sender.terminal] = updated;
-    return updated;
-  });
-  return result;
+export function reserveTabMessageNum(socket, workspace, tab) {
+  return updateTabState(socket, workspace, tab, state => state.nextSenderNum++).result;
 }
 
-export function markTabSenderReplied(socket, workspace, tab, terminal, repliedAt) {
-  const file = tabStateFile(socket, workspace, tab);
-  if (!fs.existsSync(file)) return null;
-  const { result } = updateTabState(socket, workspace, tab, state => {
-    const existing = state.senders[terminal];
-    if (!existing) return null;
-    existing.status = 'replied';
-    existing.lastRepliedAt = repliedAt;
-    return existing;
+export function recordTabMessage(socket, workspace, tab, message) {
+  updateTabState(socket, workspace, tab, state => {
+    state.senders[`#${message.num}`] = message;
   });
-  return result;
+}
+
+export function markTabMessageReplied(socket, workspace, tab, num, repliedAt) {
+  if (!fs.existsSync(tabStateFile(socket, workspace, tab))) return;
+  updateTabState(socket, workspace, tab, state => {
+    // 旧记录以终端为键，仍按记录中的编号回传。
+    const message = Object.values(state.senders).find(item => item.num === num);
+    if (!message) return;
+    message.status = 'replied';
+    message.lastRepliedAt = repliedAt;
+  });
 }
 
 export function findLiveSenders(state, livePanes) {
@@ -167,34 +152,34 @@ export function findLiveSenders(state, livePanes) {
 
 export function resolveReplyTarget(senders, to) {
   const formatCandidate = s => `#${s.num} · ${s.label || s.role || s.tool || '来源'}（${s.pane}）`;
-  if (to !== undefined && String(to).trim() !== '') {
-    const raw = String(to).trim();
-    const numMatch = /^#?(\d+)$/.exec(raw);
-    if (numMatch) {
-      const target = senders.find(s => s.num === Number(numMatch[1]));
-      if (!target) throw new Error(`当前标签页中找不到编号 #${numMatch[1]} 的发言来源`);
-      return target;
-    }
-    const byPane = senders.find(s => s.pane === raw);
-    if (byPane) return byPane;
+  const raw = String(to ?? '').trim();
+  const numMatch = /^#?(\d+)$/.exec(raw);
+  if (numMatch) {
+    const target = senders.find(s => s.num === Number(numMatch[1]));
+    if (!target) throw new Error(`当前标签页中找不到编号 #${numMatch[1]} 的译文`);
+    return target;
+  }
+
+  let matches = senders;
+  if (raw) {
+    const byPane = senders.filter(s => s.pane === raw);
     const lower = raw.toLowerCase();
-    const byName = senders.filter(s =>
+    matches = byPane.length ? byPane : senders.filter(s =>
       (s.role && s.role.toLowerCase() === lower) ||
       (s.label && s.label.toLowerCase() === lower));
-    if (byName.length === 1) return byName[0];
-    if (byName.length > 1) {
-      throw new Error(`目标「${raw}」匹配多个来源，请用编号或面板 ID 指定：${byName.map(formatCandidate).join('、')}`);
+    if (!matches.length) {
+      const available = senders.length ? `，候选为 ${senders.map(formatCandidate).join('、')}` : '';
+      throw new Error(`当前标签页中找不到目标来源「${raw}」${available}`);
     }
-    throw new Error(`当前标签页中找不到目标来源「${raw}」${senders.length ? `；可选：${senders.map(formatCandidate).join('、')}` : ''}`);
   }
-  const waiting = senders.filter(s => s.status === 'waiting_reply');
-  if (waiting.length === 1) return waiting[0];
-  if (waiting.length > 1) {
-    throw new Error(`当前有多个来源在等待回复，请指定 --to：${waiting.map(formatCandidate).join('、')}`);
+
+  const waiting = matches.filter(s => s.status === 'waiting_reply');
+  const candidates = waiting.length ? waiting : matches;
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length > 1) {
+    const scope = raw ? `目标「${raw}」` : '当前标签页';
+    const description = waiting.length ? '多条消息在等待回复' : '多条历史消息';
+    throw new Error(`${scope}有${description}，请用 --to "#编号" 指定，候选为 ${candidates.map(formatCandidate).join('、')}`);
   }
-  if (senders.length === 1) return senders[0];
-  if (senders.length > 1) {
-    throw new Error(`当前标签页有多个历史来源，请指定 --to：${senders.map(formatCandidate).join('、')}`);
-  }
-  throw new Error('当前标签页尚无等待回复的发言来源');
+  throw new Error('当前标签页尚无可回复的译文');
 }

@@ -1317,7 +1317,8 @@ export function inspectTab(o = {}) {
 
   const tabState = readTabState(socket, self.workspace_id, self.tab_id);
   const reg = tabState.translator;
-  const senderByTerminal = new Map(findLiveSenders(tabState, tabPanes).map(s => [s.terminal, s]));
+  const liveSenders = findLiveSenders(tabState, tabPanes);
+  const latestSenderByTerminal = new Map(liveSenders.map(s => [s.terminal, s]));
 
   const panes = tabPanes.map(p => {
     const isSelf = p.pane_id === self.pane_id && p.terminal_id === self.terminal_id;
@@ -1351,7 +1352,7 @@ export function inspectTab(o = {}) {
       if (m) identity = { role: m[1], source: 'hms', round: null, run: null, task: null };
     }
     identity ??= { role: null, source: 'unregistered', round: null, run: null, task: null };
-    const sender = senderByTerminal.get(p.terminal_id);
+    const sender = latestSenderByTerminal.get(p.terminal_id);
     const cwd = p.foreground_cwd || p.cwd || null;
     const label = identity.role || p.name || (cwd ? path.basename(cwd) : null) || p.agent;
     return {
@@ -1368,7 +1369,7 @@ export function inspectTab(o = {}) {
   const translator = regLive ?? (translators.length === 1 ? translators[0] : null);
   const translatorConflict = !translator && translators.length > 1;
   const paneByTerminal = new Map(panes.map(p => [p.terminal, p]));
-  const senders = findLiveSenders(tabState, tabPanes).map(s => {
+  const senders = liveSenders.map(s => {
     const live = paneByTerminal.get(s.terminal);
     return {
       ...s,

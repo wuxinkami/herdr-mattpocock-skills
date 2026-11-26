@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import {
   agentInfo, herdr, inspectTab, isMainModule, nowIso, panelSessionId, senderPanel,
 } from '../../herdr-mattpocock-skills/scripts/hms.mjs';
-import { clearTabTranslator, markTabSenderReplied, recordTabSender, registerTabTranslator, resolveReplyTarget } from '../../herdr-mattpocock-skills/scripts/tab-state.mjs';
+import {
+  clearTabTranslator, markTabMessageReplied, recordTabMessage, registerTabTranslator, reserveTabMessageNum, resolveReplyTarget,
+} from '../../herdr-mattpocock-skills/scripts/tab-state.mjs';
 
 const BOOL = new Set(['replace', 'help']);
 const STATUS_MAP = {
@@ -108,6 +110,12 @@ function cmdUnregister(o) {
   out({ unregistered: cleared, pane: live.pane_id, workspace: live.workspace_id, tab: live.tab_id });
 }
 
+function agentInTab(tab, target) {
+  const live = agentInfo(tab.herdrSocket, target.pane);
+  if (live && live.terminal_id === target.terminal && live.workspace_id === tab.workspace && live.tab_id === tab.tab) return live;
+  return null;
+}
+
 function cmdSend(o) {
   const message = readMessage(o);
   const status = normalizeStatus(o.status);
@@ -128,8 +136,8 @@ function cmdSend(o) {
     throw new Error('当前面板就是翻译者自身，不能向自己发送待译消息');
   }
 
-  const liveTranslator = agentInfo(tab.herdrSocket, tab.translator.pane);
-  if (!liveTranslator || liveTranslator.terminal_id !== tab.translator.terminal) {
+  const liveTranslator = agentInTab(tab, tab.translator);
+  if (!liveTranslator) {
     throw new Error(`翻译者面板 ${tab.translator.pane} 已关闭或会话身份已变更，消息未送达`);
   }
   if (liveTranslator.agent_status === 'blocked') {
@@ -137,22 +145,12 @@ function cmdSend(o) {
   }
 
   const label = o.label?.trim() || selfPane.role || selfPane.label;
-  const livePanes = tab.panes.map(p => ({ pane_id: p.pane, terminal_id: p.terminal }));
-  const sender = recordTabSender(tab.herdrSocket, tab.workspace, tab.tab, {
-    pane: selfPane.pane,
-    terminal: selfPane.terminal,
-    role: selfPane.role,
-    label,
-    tool: selfPane.tool,
-    sessionId: selfPane.sessionId,
-    status,
-    kind,
-    lastSentAt: nowIso(),
-  }, livePanes);
-
+  const num = reserveTabMessageNum(tab.herdrSocket, tab.workspace, tab.tab);
   const payload = [
     '[HERDR_TRANSLATE_IN]',
-    `source_num: #${sender.num}`,
+    `message_num: #${num}`,
+    // 已加载旧版技能的翻译者仍从 source_num 取展示编号。
+    `source_num: #${num}`,
     `source_role: ${selfPane.role ?? label}`,
     `source_label: ${label}`,
     `source_tool: ${selfPane.tool}`,
@@ -166,9 +164,22 @@ function cmdSend(o) {
   ].join('\n');
 
   herdr(['agent', 'prompt', liveTranslator.pane_id, payload], { socket: tab.herdrSocket });
+  recordTabMessage(tab.herdrSocket, tab.workspace, tab.tab, {
+    num,
+    pane: selfPane.pane,
+    terminal: selfPane.terminal,
+    role: selfPane.role,
+    label,
+    tool: selfPane.tool,
+    sessionId: selfPane.sessionId,
+    status,
+    kind,
+    lastSentAt: nowIso(),
+  });
   out({
     delivered: true,
-    sourceNum: sender.num,
+    messageNum: num,
+    sourceNum: num,
     sourceLabel: label,
     sourceRole: selfPane.role,
     sourcePane: selfPane.pane,
@@ -183,16 +194,16 @@ function cmdReply(o) {
   const message = readMessage(o);
   const tab = inspectTab(o);
   const target = resolveReplyTarget(tab.senders, o.to);
-  const liveTarget = agentInfo(tab.herdrSocket, target.pane);
-  if (!liveTarget || liveTarget.terminal_id !== target.terminal) {
+  const liveTarget = agentInTab(tab, target);
+  if (!liveTarget) {
     throw new Error(`来源面板 ${target.pane}（#${target.num} ${target.label}）已关闭或会话身份已变更，回复未送达`);
   }
   if (liveTarget.agent_status === 'blocked') {
     throw new Error(`来源面板 ${target.pane}（#${target.num} ${target.label}）正在等待交互（blocked），回复未送达`);
   }
-  const payload = `[来自用户（经翻译者转述）]\n${message}`;
+  const payload = `[来自用户（经翻译者转述，回复译文 #${target.num}）]\n${message}`;
   herdr(['agent', 'prompt', liveTarget.pane_id, payload], { socket: tab.herdrSocket });
-  markTabSenderReplied(tab.herdrSocket, tab.workspace, tab.tab, target.terminal, nowIso());
+  markTabMessageReplied(tab.herdrSocket, tab.workspace, tab.tab, target.num, nowIso());
   out({
     delivered: true,
     toNum: target.num,
@@ -206,7 +217,7 @@ function cmdReply(o) {
 const HELP = `translator — Herdr 同标签页翻译者通信
 
   tab [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--round R | --context C] [--project DIR]
-                                                         查看当前标签页的存活面板、翻译者与发言来源
+                                                         查看当前标签页的存活面板、翻译者与译文状态
   register [--replace] [--herdr-session NAME] [--parent PANE或地址] [--session-id ID]
                                                          将当前面板登记为本标签页的翻译者
   unregister [--herdr-session NAME] [--parent PANE或地址] [--session-id ID]

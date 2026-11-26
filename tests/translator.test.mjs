@@ -126,6 +126,7 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
       const pane = findAgent(a[2]);
       if (!pane) fail('agent_not_found', 'agent not found');
       if (pane.agent_status === 'blocked') fail('agent_blocked', 'agent_blocked');
+      if (pane.reject_prompt) fail('agent_prompt_failed', 'prompt rejected');
       const firstPrompt = !(pane.prompts?.length);
       (pane.prompts ??= []).push(a[3]);
       if (firstPrompt && pane.agent === 'agy') pane.agent_session = { value: 'agy-conv-' + pane.pane_id };
@@ -200,7 +201,7 @@ test('通过技能目录软链接调用 HMS 会执行入口', t => {
   assert.match(result.stdout, /^hms — Herdr 角色调度/);
 });
 
-test('通过技能目录软链接调用翻译者可以回传回复、查询并发送', t => {
+test('通过技能目录软链接调用翻译者可发送新译文、回传旧编号并查询各自状态', t => {
   const source = 'w1:p-source';
   const translator = 'w1:p-translator';
   const f = tabFixture(t, {
@@ -213,7 +214,20 @@ test('通过技能目录软链接调用翻译者可以回传回复、查询并�
   const linked = linkSkill(f.dir, translatorCli);
 
   f.runTr(['register'], { pane: translator });
-  f.runTr(['send', '--message', '请确认配置'], { pane: source });
+  const tabsDir = path.join(f.dir, 'state', 'hms', 'tabs');
+  const tabFile = path.join(tabsDir, fs.readdirSync(tabsDir)[0]);
+  const stored = JSON.parse(fs.readFileSync(tabFile, 'utf8'));
+  stored.nextSenderNum = 2;
+  stored.senders['term-source'] = {
+    num: 1, pane: source, terminal: 'term-source', label: 'codex', tool: 'codex', status: 'waiting_reply',
+  };
+  fs.writeFileSync(tabFile, JSON.stringify(stored));
+
+  const sent = f.runScript(linked, ['send', '--message', '后续结果'], { pane: source });
+  assert.equal(sent.delivered, true);
+  assert.equal(sent.messageNum, 2);
+  assert.equal(sent.sourceNum, 2);
+  assert.equal(sent.translatorPane, translator);
 
   const result = f.runScript(linked, ['reply', '--to', '#1'], { pane: translator, input: '同意', raw: true });
   assert.ok(result.stdout, 'reply 缺少投递回执');
@@ -222,15 +236,14 @@ test('通过技能目录软链接调用翻译者可以回传回复、查询并�
   assert.equal(reply.toNum, 1);
   assert.equal(reply.toPane, source);
   assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === source).prompts, [
-    '[来自用户（经翻译者转述）]\n同意',
+    '[来自用户（经翻译者转述，回复译文 #1）]\n同意',
   ]);
 
   const tab = f.runScript(linked, ['tab'], { pane: translator });
-  assert.equal(tab.senders[0].status, 'replied');
-
-  const sent = f.runScript(linked, ['send', '--message', '后续结果'], { pane: source });
-  assert.equal(sent.delivered, true);
-  assert.equal(sent.translatorPane, translator);
+  assert.deepEqual(tab.senders.map(s => [s.num, s.status]), [[1, 'replied'], [2, 'waiting_reply']]);
+  const sourceSummary = tab.panes.find(p => p.pane === source);
+  assert.equal(sourceSummary.senderNum, 2);
+  assert.equal(sourceSummary.senderStatus, 'waiting_reply');
 });
 
 test('translator 默认不启用，挂载 herdr-translator 时自动联动核对、单例派工并跨阶段保留', t => {
@@ -347,7 +360,7 @@ test('手动打开的翻译者登记后被 HMS 直接复用，且作为借用面
   assert.match(f.runHms(['close', reused.address], { pane: 'w1:p1', expected: 1 }).stderr, /借用面板保留/);
 });
 
-test('多对一来源编号稳定、支持 stdin 与事后追翻、按编号或身份精准回传并拒绝歧义和失效终端', t => {
+test('每条译文独立编号并回传对应的回复，同一面板有多条待回复时要求指定编号', t => {
   const f = tabFixture(t, {
     panes: [
       { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-sec', agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-sess' } },
@@ -371,43 +384,57 @@ test('多对一来源编号稳定、支持 stdin 与事后追翻、按编号或�
   // 翻译者不能发给自己。
   assert.match(f.runTr(['send', '--message', '自发'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /不能向自己发送/);
 
-  // 多个来源依次发给同一个翻译者：grill (#1)、pm (#2)、grill 再发仍沿用 #1、手动未登记 Codex 事后追翻 (#3)。
+  // grill 连续发言时，两条消息都保留各自的编号和状态。
   const s1 = f.runTr(['send', '--kind', 'grill', '--status', 'waiting_reply', '--message', 'Q1: 选方案 A 还是 B？'], { pane: grill.pane, withProject: false });
-  assert.equal(s1.sourceNum, 1);
+  assert.equal(s1.messageNum, 1);
   assert.equal(s1.sourceRole, 'grill');
   assert.equal(s1.translatorPane, 'w1:p-agy');
 
   const s2 = f.runTr(['send', '--status', 'waiting_reply'], { pane: pm.pane, input: '已完成票 #1，含 `code`\n等待确认合并', withProject: false });
-  assert.equal(s2.sourceNum, 2);
+  assert.equal(s2.messageNum, 2);
   assert.equal(s2.sourceRole, 'pm');
 
   const s1Again = f.runTr(['send', '--kind', 'grill', '--status', 'waiting_reply', '--message', '补充 Q2'], { pane: grill.pane, withProject: false });
-  assert.equal(s1Again.sourceNum, 1);
+  assert.equal(s1Again.messageNum, 3);
 
   const s3 = f.runTr(['send', '--kind', 'retroactive', '--status', 'waiting_reply', '--message', '上一轮看不懂的输出'], { pane: 'w1:p-manual', withProject: false });
-  assert.equal(s3.sourceNum, 3);
+  assert.equal(s3.messageNum, 4);
   assert.equal(s3.sourceLabel, 'my-codex');
 
   const agyPrompts = f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p-agy').prompts;
   assert.equal(agyPrompts.length, 4);
-  assert.match(agyPrompts[0], /\[HERDR_TRANSLATE_IN\][\s\S]*source_num: #1[\s\S]*source_role: grill[\s\S]*status: 等待回复[\s\S]*Q1: 选方案 A 还是 B？/);
-  assert.match(agyPrompts[1], /source_num: #2[\s\S]*source_role: pm[\s\S]*已完成票 #1，含 `code`/);
-  assert.match(agyPrompts[3], /source_num: #3[\s\S]*source_label: my-codex[\s\S]*kind: retroactive/);
+  assert.match(agyPrompts[0], /\[HERDR_TRANSLATE_IN\][\s\S]*message_num: #1[\s\S]*source_role: grill[\s\S]*status: 等待回复[\s\S]*Q1: 选方案 A 还是 B？/);
+  assert.match(agyPrompts[1], /message_num: #2[\s\S]*source_role: pm[\s\S]*已完成票 #1，含 `code`/);
+  assert.match(agyPrompts[2], /message_num: #3[\s\S]*source_num: #3[\s\S]*source_pane: .*\n[\s\S]*补充 Q2/);
+  assert.match(agyPrompts[3], /message_num: #4[\s\S]*source_label: my-codex[\s\S]*kind: retroactive/);
 
-  // 多个来源等待回复时，省略 --to 必须报错提示选择，绝不盲猜。
-  assert.match(f.runTr(['reply', '--message', '同意'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /多个来源在等待回复/);
+  // 多条译文待回复时，用身份或面板筛选也可能匹配多条。
+  assert.match(f.runTr(['reply', '--message', '同意'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /多条消息在等待回复/);
+  assert.match(f.runTr(['reply', '--to', 'grill', '--message', '同意'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /#1[\s\S]*#3/);
+  assert.match(f.runTr(['reply', '--to', grill.pane, '--message', '同意'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /#1[\s\S]*#3/);
 
-  // 分别按 #2、按身份 grill 回传，最后仅剩 #3 时可省略 --to 直回！
+  // 先回新一条 grill 消息，第一条仍等待回复。随后按身份回第一条。
+  const newer = f.runTr(['reply', '--to', '#3', '--message', '先答 Q2'], { pane: 'w1:p-agy', withProject: false });
+  assert.equal(newer.toPane, grill.pane);
+  assert.equal(newer.toNum, 3);
+  assert.deepEqual(f.runTr(['tab'], { pane: 'w1:p-agy' }).senders.map(s => [s.num, s.status]), [
+    [1, 'waiting_reply'], [2, 'waiting_reply'], [3, 'replied'], [4, 'waiting_reply'],
+  ]);
   const r2 = f.runTr(['reply', '--to', '#2'], { pane: 'w1:p-agy', input: '可以合并', withProject: false });
   assert.equal(r2.toPane, pm.pane);
   const r1 = f.runTr(['reply', '--to', 'grill', '--message', '选方案 A'], { pane: 'w1:p-agy', withProject: false });
   assert.equal(r1.toPane, grill.pane);
+  assert.equal(r1.toNum, 1);
   const r3 = f.runTr(['reply', '--message', '懂了，继续'], { pane: 'w1:p-agy', withProject: false });
   assert.equal(r3.toPane, 'w1:p-manual');
+  assert.equal(r3.toNum, 4);
 
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), '[来自用户（经翻译者转述）]\n可以合并');
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === grill.pane).prompts.at(-1), '[来自用户（经翻译者转述）]\n选方案 A');
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p-manual').prompts.at(-1), '[来自用户（经翻译者转述）]\n懂了，继续');
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), '[来自用户（经翻译者转述，回复译文 #2）]\n可以合并');
+  assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === grill.pane).prompts.slice(-2), [
+    '[来自用户（经翻译者转述，回复译文 #3）]\n先答 Q2',
+    '[来自用户（经翻译者转述，回复译文 #1）]\n选方案 A',
+  ]);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p-manual').prompts.at(-1), '[来自用户（经翻译者转述，回复译文 #4）]\n懂了，继续');
 
   // 翻译者 blocked 时发信明确报错；目标面板 terminal_id 变更时回传拒绝防错投。
   f.mutateState(s => {
@@ -415,7 +442,30 @@ test('多对一来源编号稳定、支持 stdin 与事后追翻、按编号或�
     s.sessions.main.panes.find(p => p.pane_id === 'w1:p-manual').terminal_id = 'term-replaced';
   });
   assert.match(f.runTr(['send', '--message', '阻塞测试'], { pane: pm.pane, expected: 1, withProject: false }).stderr, /blocked/);
-  assert.match(f.runTr(['reply', '--to', '#3', '--message', '不应送达'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /找不到编号 #3|会话身份已变更/);
+  assert.match(f.runTr(['reply', '--to', '#4', '--message', '不应送达'], { pane: 'w1:p-agy', expected: 1, withProject: false }).stderr, /找不到编号 #4|会话身份已变更/);
+});
+
+test('Herdr 拒绝待译消息时不产生待回复记录，重试后以新编号登记', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle' },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle', reject_prompt: true },
+    ],
+  });
+  f.runTr(['register'], { pane: translator });
+
+  const failed = f.runTr(['send', '--message', '结果汇报'], { pane: source, expected: 1 });
+  assert.match(failed.stderr, /prompt rejected/);
+  assert.equal(failed.stdout, '');
+  assert.deepEqual(f.runTr(['tab'], { pane: translator }).senders, []);
+
+  f.mutateState(s => { s.sessions.main.panes.find(p => p.pane_id === translator).reject_prompt = false; });
+  const retry = f.runTr(['send', '--status', 'completed', '--message', '结果汇报'], { pane: source });
+  assert.equal(retry.delivered, true);
+  assert.equal(retry.messageNum, 2);
+  assert.deepEqual(f.runTr(['tab'], { pane: translator }).senders.map(s => [s.num, s.status]), [[2, 'completed']]);
 });
 
 test('秘书纯路由边界与领域术语表已落地', () => {
