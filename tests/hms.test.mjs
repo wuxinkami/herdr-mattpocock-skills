@@ -1194,8 +1194,34 @@ test('手动 Codex 的启动 hook 和 HMS 从实时状态栏核对自身，在�
     s.sessions.default.panes[0].visible = `${mainThread}\n${defaultFooter}`;
     s.sessions.main.panes[0].visible = footer('gpt-test', `${mainThread.slice(0, 29)}...`);
   });
-  assert.match(f.run([...spawn, '--herdr-session', 'default', '--parent', 'w1:p4'], { expected: 1, env }).stderr, /状态栏未显示本线程的完整 ID/);
+  assert.match(f.run([...spawn, '--herdr-session', 'default', '--parent', 'w1:p4'], { expected: 1, env }).stderr, /终端标题和状态栏均未匹配当前 Codex 线程/);
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
+});
+
+test('窄分屏中 Codex 通过终端标题核对发起面板', t => {
+  const thread = '01a10000-0000-7000-8000-123450000001';
+  const otherThread = '01a10000-0000-7000-8000-987650000002';
+  const title = `${thread.slice(0, 29)}... | Stella`;
+  const pane = { pane_id: 'w1:p4', workspace_id: 'w1', agent: 'codex', agent_status: 'idle',
+    visible: '› Ask Codex to do anything\n  gpt-test · /project · Sta…\n  ? for shortcuts' };
+  const f = multiSessionFixture(t, { sessions: {
+    default: { panes: [{ ...pane, tab_id: 'w1:t4', terminal_id: 'term-default',
+      agent_session: { value: thread }, terminal_title: `${otherThread.slice(0, 29)}... | Stella` }] },
+    main: { panes: [{ ...pane, tab_id: 'w1:t9', terminal_id: 'term-main',
+      terminal_title_stripped: title }] },
+  } });
+  const env = { CODEX_THREAD_ID: thread, HERDR_SOCKET_PATH: f.sockets.default, HERDR_PANE_ID: pane.pane_id };
+  const where = f.run(['where'], { env });
+  assert.deepEqual([where.herdrSession, where.tab, where.pane, where.terminalId, where.sessionId],
+    ['main', 'w1:t9', pane.pane_id, 'term-main', thread]);
+  const translator = path.join(skillsDir, 'herdr-translator/scripts/translator.mjs');
+  assert.equal(f.run(['tab', '--herdr-session', 'main', '--parent', where.address], { env, script: translator }).tab, 'w1:t9');
+
+  f.mutateState(s => { s.sessions.default.panes[0].terminal_title = title; });
+  assert.match(f.run(['where'], { env, expected: 1 }).stderr, /匹配多个 Herdr 面板/);
+
+  f.mutateState(s => { s.sessions.default.panes[0].visible = `  gpt-test · ${otherThread}\n  ? for shortcuts`; });
+  assert.equal(f.run(['where'], { env }).herdrSession, 'main');
 });
 
 test('双会话共存时按目标 socket 分屏启动 wayfinder，允许跨会话同名面板与同名 agent', t => {

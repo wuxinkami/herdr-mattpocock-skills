@@ -19,6 +19,8 @@ const HMS = path.join(SKILL_DIR, 'scripts', 'hms.mjs');
 const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const SINGLETON_NAME_RE = /^hms-[0-9a-f]{12}-([a-z][a-z0-9_-]*)$/;
 const SESSION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Codex uses 29 UUID characters followed by "..." for its terminal title item.
+const CODEX_TITLE_UUID_PREFIX_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{5}\.\.\.$/i;
 const TRANSLATOR_SKILL = 'herdr-translator';
 const PANEL_ROLES = new Set(['pm', 'frontend', 'backend', 'grill', 'prototype', 'translator']);
 const DEVELOPMENT_ROLES = new Set(['pm', 'frontend', 'backend', 'merger']);
@@ -781,6 +783,13 @@ function codexStatusThreadIds(visible) {
   return new Set(fields.filter(field => SESSION_UUID_RE.test(field)));
 }
 
+function codexTitleMatchesThread(agent, threadId) {
+  const title = agent.terminal_title_stripped ?? agent.terminal_title ?? '';
+  const ids = title.split(/[\s|]+/).filter(field => SESSION_UUID_RE.test(field) || CODEX_TITLE_UUID_PREFIX_RE.test(field));
+  const shortened = `${threadId.slice(0, 29)}...`;
+  return ids.length > 0 && ids.every(id => id === threadId || id === shortened);
+}
+
 function dstPanelSession(socket, pane) {
   try {
     const info = paneProcessInfo(socket, pane);
@@ -830,21 +839,27 @@ export function findCodexPanel(threadId) {
     for (const live of agents) {
       if (live.agent !== 'codex') continue;
       const { raw } = query(['pane', 'read', live.pane_id, '--source', 'visible', '--lines', '2'], socket);
-      if (!codexStatusThreadIds(raw).has(threadId)) continue;
+      const ids = codexStatusThreadIds(raw);
+      const matchedTitle = ids.size === 0 && codexTitleMatchesThread(live, threadId);
+      if (!ids.has(threadId) && !matchedTitle) continue;
       if (match) {
         throw new Error(`Codex 线程 ${threadId} 匹配多个 Herdr 面板（${match.herdrSession}/${match.live.pane_id}、${name}/${live.pane_id}）`);
       }
-      match = { socket, herdrSession: name, live, sessionId: threadId };
+      match = { socket, herdrSession: name, live, sessionId: threadId, matchedTitle };
     }
   }
   if (!match) return null;
-  const { live, socket } = match;
+  const { matchedTitle, ...panel } = match;
+  const { live, socket } = panel;
   const current = query(['pane', 'get', live.pane_id], socket).result?.pane;
   if (current?.agent !== 'codex' || !live.terminal_id || current.terminal_id !== live.terminal_id || current.pane_id !== live.pane_id ||
       !current.tab_id || current.tab_id !== live.tab_id || !current.workspace_id || current.workspace_id !== live.workspace_id) {
     throw new Error(`核对时 Herdr 面板 ${match.herdrSession}/${live.pane_id} 的终端或标签页已变更，请重试`);
   }
-  return match;
+  if (matchedTitle && !codexTitleMatchesThread(current, threadId)) {
+    throw new Error(`核对时 Herdr 面板 ${match.herdrSession}/${live.pane_id} 的终端标题已变更，请重试`);
+  }
+  return panel;
 }
 
 function callerDistance(socket, pane, ancestors) {
@@ -864,7 +879,7 @@ function verifyCaller(o, ref, selected, { socket, live, sessionId, herdrSession 
     }
     if (ref) checkPanelBinding(socket, ref, live, sessionId);
     verifyCallerSession(o, socket, live, sessionId);
-    // 回报地址只使用 Herdr 能核对的字段。当前线程 ID 来自 Codex 的状态栏。
+    // 回报地址只使用 Herdr 能核对的字段。当前线程 ID 单独由 Codex 提供。
     const parent = live.agent_session?.value === sessionId ? live : { ...live, agent_session: undefined };
     return { socket, live: parent, sessionId, herdrSession };
   }
@@ -909,8 +924,8 @@ function callerPanel(o, { checkCodex = false } = {}) {
     return verifyCaller(o, ref, selected, matches[0]);
   }
   if (codex && checkCodex) {
-    const visible = findCodexPanel(threadId);
-    if (visible) return verifyCaller(o, ref, selected, visible);
+    const panel = findCodexPanel(threadId);
+    if (panel) return verifyCaller(o, ref, selected, panel);
     if (!(ref?.managed === true && ref.socket && ref.terminal)) return null;
   }
   if (!selected || (!ref && !o.sessionId)) return null;
@@ -942,7 +957,7 @@ export function senderPanel(o) {
     return caller;
   }
   if (SESSION_UUID_RE.test(process.env.CODEX_THREAD_ID ?? '')) {
-    throw new Error('无法确认发起面板：Herdr 可见的 Codex 状态栏未显示本线程的完整 ID。请在当前 Codex 的 /statusline 启用 thread-id，确保完整显示后重试 hms where');
+    throw new Error('无法确认发起面板：Herdr 的终端标题和状态栏均未匹配当前 Codex 线程。请在当前 Codex 输入 /title thread-id activity thread-name project-name，再重试 hms where');
   }
   const inherited = process.env.HERDR_SOCKET_PATH ?? process.env.HERDR_SESSION;
   throw new Error(`无法确认发起面板${inherited ? `（进程继承 ${inherited}，面板 ${process.env.HERDR_PANE_ID ?? '未知'}）` : ''}。请用 --herdr-session <名称> --parent <面板 ID>，或传入带 socket 的 --parent 地址`);
@@ -1466,9 +1481,9 @@ function detectActualCaller() {
   }
   if (codex) {
     try {
-      const visible = findCodexPanel(threadId);
-      if (visible) return visible;
-    } catch { /* 状态栏无法核对时退回保守判断。 */ }
+      const panel = findCodexPanel(threadId);
+      if (panel) return panel;
+    } catch { /* 面板无法核对时退回保守判断。 */ }
   }
   return null;
 }

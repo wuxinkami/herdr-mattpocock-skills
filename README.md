@@ -29,12 +29,12 @@ Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次�
 
 ## Codex 安装
 
-选择 `codex` 时，安装器向对应目录的 `hooks.json` 加入 HMS `SessionStart`，并在 `config.toml` 的状态栏缺少 `thread-id` 时补上该字段。已有 hooks 和状态栏条目的顺序随配置保留。
+选择 `codex` 时，安装器向对应目录的 `hooks.json` 加入 HMS `SessionStart`，并在状态栏和终端标题缺少 `thread-id` 时补上该字段。已有条目按原顺序排列。显式设为 `[]` 的终端标题保持关闭。
 
 - 项目安装使用项目的 `.codex/`。
 - 全局安装使用 `~/.codex/`，Windows 使用 `%USERPROFILE%\.codex\`。设置 `CODEX_HOME` 时以该目录为准。
-- 项目未设置 `tui.status_line` 或数组只有 `thread-id` 时，安装器继承用户状态栏的顺序。若 `CODEX_HOME` 指向当前项目的 `.codex/`，则从用户默认目录读取。项目已有其他状态栏项时保留项目自己的列表。
+- 项目未设置 `tui.terminal_title`、未设置 `tui.status_line`，或状态栏只有 `thread-id` 时，安装器从用户配置继承对应列表。若 `CODEX_HOME` 指向当前项目的 `.codex/`，则从用户默认目录读取。
 
-重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。Hook 在首个回合把 Herdr 坐标交给模型。共享 app-server 下，HMS 用状态栏完整线程 ID 实时核对面板，`thread-id` 可放在任意位置。 [Codex hook 文档](https://developers.openai.com/codex/hooks/)
+重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。Hook 在首个回合把 Herdr 坐标交给模型。共享 app-server 下，HMS 可从 Herdr 的终端标题核对窄分屏中的发起面板。已打开的 Codex 会话可用 `/title thread-id activity thread-name project-name` 启用本次会话的标题字段。 [Codex hook 文档](https://developers.openai.com/codex/hooks/) · [Codex 标题命令](https://learn.chatgpt.com/docs/developer-commands?surface=cli#configure-terminal-title-items-with-title)
 
 再次安装会更新同一条 HMS hook。`status` 可检查登记情况。卸载时会移除安装器登记的 HMS hook。

@@ -113,5 +113,6 @@ hms record add --context "$context" --run "$run" --role "$role" --tool "$tool" -
 - 用 `hms resolve --context "$context"` 加 `--set 角色.tool=CLI`、`--set 角色.model=型号`、`--set 角色.effort=等级` 或 `--on`、`--off` 预览变更。临时换 CLI 沿用项目为该 CLI 配置的唯一型号，否则问一次，可选 `default`。
 - 用 `hms record update --context "$context" --confirmed "$reply"` 加相同选项更新。已经确认的团队只补确认变化项，用户点名即确认。只登记答复用 `hms record confirm --context "$context" --confirmed "$reply"`。以后续返回的 context 为准。
 - 旧的简单模式 context 可用 `hms record update --context "$context" --mode complex` 加本阶段所需身份接入团队台账。
-- 手动启动的 Codex 使用共享 app-server 时，HMS 用当前线程 ID 匹配各 Herdr 会话的可见状态栏。`thread-id` 可放在 `/statusline` 的任意位置。定位失败时确保完整 ID 显示，再运行 `hms where`。`--herdr-session` 是 Herdr 会话名，如 `main`。`--parent` 接受 `where` 返回的地址或面板 ID。`--session-id` 是 agent 的原生会话 ID。旧地址缺少 socket 时，可用 `--herdr-session` 指定对应会话。
+- 共享 app-server 下，窄分屏可通过 Codex 终端标题核对发起面板。若定位失败，在发起方 Codex 输入 `/title thread-id activity thread-name project-name`，再运行 `hms where`。状态栏的 `thread-id` 可放在任意位置。
+- `--herdr-session` 是 Herdr 会话名，如 `main`。`--parent` 接受 `where` 返回的地址或面板 ID。`--session-id` 是 agent 的原生会话 ID。旧地址缺少 socket 时，可用 `--herdr-session` 指定对应会话。
 - 查启动参数用 `hms argv "$role" --context "$context"`，可加 `--headless` 或 `--fresh`。

@@ -40,7 +40,8 @@ function put(file, text) {
 
 const read = file => fs.readFileSync(file, 'utf8');
 const json = file => JSON.parse(read(file));
-const statusLine = file => getStaticTOMLValue(parseTOML(read(file))).tui.status_line;
+const tui = file => getStaticTOMLValue(parseTOML(read(file))).tui;
+const statusLine = file => tui(file).status_line;
 
 function terminal(t, env, answers) {
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
@@ -97,7 +98,8 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
   put(configFile, [
     '# Keep this file', 'model = "custom"', '["tui"] # Existing section',
     'status_line = [', '  "current-dir", # Keep its note', '  "thread-id",', '  "context-used"', '  , "thread-id"',
-    '] # Keep the array note', '', '[features]', 'foo = true', '',
+    '] # Keep the array note', 'terminal_title = ["thread-name", "session-id", "activity"]', '',
+    '[features]', 'foo = true', '',
   ].join('\r\n'));
   put(hooksFile, JSON.stringify(userHooks));
   put(routing, '{"active":false}\n');
@@ -115,6 +117,7 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
 
   const config = read(configFile);
   assert.deepEqual(statusLine(configFile), ['current-dir', 'thread-id', 'context-used']);
+  assert.deepEqual(tui(configFile).terminal_title, ['thread-name', 'session-id', 'activity']);
   for (const text of ['# Keep this file', '# Keep its note', '] # Keep the array note', '[features]\r\nfoo = true']) {
     assert.ok(config.includes(text), text);
   }
@@ -138,7 +141,7 @@ test('选择 Codex 项目安装时合并已有配置，多选不重复安装，�
   assert.ok(fs.existsSync(path.join(project, '.claude', 'skills', 'herdr-translator', 'SKILL.md')));
 });
 
-test('全局安装只配置用户目录，项目安装只写项目且继承用户状态栏', t => {
+test('全局安装只配置用户目录，项目安装只写项目且继承用户状态栏和终端标题', t => {
   const { project, profile, root, run } = fixture(t);
   const userDir = path.join(profile, '.codex');
   const userConfig = path.join(userDir, 'config.toml');
@@ -146,6 +149,7 @@ test('全局安装只配置用户目录，项目安装只写项目且继承用�
   put(userConfig, 'tui = { status_line = ["context-used"], status_line_use_colors = false }\n');
   run(['install', '--agent=codex', '--global']);
   assert.deepEqual(statusLine(userConfig), ['thread-id', 'context-used']);
+  assert.deepEqual(tui(userConfig).terminal_title, ['thread-id', 'activity', 'thread-name', 'project-name']);
   assert.ok(read(userConfig).includes('status_line_use_colors = false'));
   assert.equal(json(userHooks).hooks.SessionStart[0].hooks[0].command, codexHookCommand(path.join(profile, hookScript)));
   assert.ok(!fs.existsSync(path.join(project, '.codex')));
@@ -154,7 +158,7 @@ test('全局安装只配置用户目录，项目安装只写项目且继承用�
   run(['install', '--agent', 'codex', '-g'], { extraEnv: { CODEX_HOME: custom } });
   assert.ok(fs.existsSync(path.join(custom, 'hooks.json')));
 
-  put(userConfig, 'tui = { status_line = ["context-used", "thread-id"], status_line_use_colors = false }\n');
+  put(userConfig, 'tui = { status_line = ["context-used", "thread-id"], terminal_title = ["project-name", "thread-id", "run-state"], status_line_use_colors = false }\n');
   const original = read(userConfig);
   run(['install', '--agent=codex', '--global']);
   assert.equal(read(userConfig), original);
@@ -165,8 +169,13 @@ test('全局安装只配置用户目录，项目安装只写项目且继承用�
   put(projectConfig, 'tui.status_line_use_colors = true\n');
   run(['install', '--target', 'codex', '--project', project]);
   assert.deepEqual(statusLine(projectConfig), ['context-used', 'thread-id']);
+  assert.deepEqual(tui(projectConfig).terminal_title, ['project-name', 'thread-id', 'run-state']);
   assert.equal(read(userConfig), original);
   assert.ok(read(projectConfig).includes('tui.status_line_use_colors = true'));
+
+  put(projectConfig, '[tui]\nterminal_title = []\n');
+  run(['install', '--target', 'codex', '--project', project]);
+  assert.deepEqual(tui(projectConfig).terminal_title, []);
 });
 
 test('重新安装会用用户状态栏补全旧项目的 thread-id 数组', t => {
