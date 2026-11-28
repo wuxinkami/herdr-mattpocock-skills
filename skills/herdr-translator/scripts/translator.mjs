@@ -3,10 +3,10 @@
 // 发言方投递待译正文、翻译者将用户回复准确回传原面板。
 import fs from 'node:fs';
 import {
-  agentInfo, herdr, inspectTab, isMainModule, nowIso, panelSessionId, senderPanel,
+  agentInfo, deliverPanelPrompt, herdr, inspectTab, isMainModule, nowIso, observePanelPrompt, paneDisplay, panelSessionId, senderPanel,
 } from '../../herdr-mattpocock-skills/scripts/hms.mjs';
 import {
-  clearTabTranslator, markTabMessageReplied, recordTabMessage, registerTabTranslator, reserveTabMessageNum, resolveReplyTarget,
+  clearTabTranslator, markTabMessageReplied, readTabState, recordTabMessage, registerTabTranslator, resolveReplyTarget, updateTabState,
 } from '../../herdr-mattpocock-skills/scripts/tab-state.mjs';
 
 const BOOL = new Set(['replace', 'help']);
@@ -57,8 +57,35 @@ function normalizeStatus(raw) {
   return mapped;
 }
 
+function tabWithConfirmedTranslations(o) {
+  const tab = inspectTab(o);
+  const { translator, herdrSocket: socket, workspace } = tab;
+  if (!translator) return tab;
+  const state = readTabState(socket, workspace, tab.tab);
+  const pending = Object.entries(state.pendingDeliveries).filter(([, attempt]) =>
+    attempt.translation && !attempt.acceptance && attempt.pane === translator.pane &&
+    attempt.terminal === translator.terminal && attempt.tool === translator.tool);
+  if (!pending.length) return tab;
+  const live = agentInTab(tab, translator);
+  if (!live) return tab;
+  const accepted = pending.flatMap(([key, attempt]) => {
+    const acceptance = observePanelPrompt(socket, live, attempt);
+    return acceptance ? [{ key, attempt, acceptance }] : [];
+  });
+  if (!accepted.length) return tab;
+  updateTabState(socket, workspace, tab.tab, current => {
+    for (const { key, attempt, acceptance } of accepted) {
+      const original = current.pendingDeliveries[key];
+      if (original?.id !== attempt.id) continue;
+      original.acceptance = acceptance;
+      recordTabMessage(current, original.translation);
+    }
+  });
+  return inspectTab(o);
+}
+
 function cmdTab(o) {
-  out(inspectTab(o));
+  out(tabWithConfirmedTranslations(o));
 }
 
 function cmdRegister(o) {
@@ -124,7 +151,7 @@ function cmdSend(o) {
 
   const tab = inspectTab(o);
   if (tab.translatorConflict) {
-    const panes = tab.translators.map(t => `${t.pane}（${t.tool}）`).join('、');
+    const panes = tab.translators.map(t => t.display).join('、');
     throw new Error(`当前标签页存在多个翻译者面板（${panes}），请先在目标翻译者面板运行 register --replace 确定唯一翻译者`);
   }
   if (!tab.translator) {
@@ -137,53 +164,45 @@ function cmdSend(o) {
   }
 
   const liveTranslator = agentInTab(tab, tab.translator);
+  const translatorDisplay = tab.translator.display;
   if (!liveTranslator) {
-    throw new Error(`翻译者面板 ${tab.translator.pane} 已关闭或会话身份已变更，消息未送达`);
+    throw new Error(`面板 ${translatorDisplay} 已关闭或会话身份已变更，消息未送达`);
   }
-  if (liveTranslator.agent_status === 'blocked') {
-    throw new Error(`翻译者面板 ${tab.translator.pane} 正在等待交互（blocked），消息未送达`);
-  }
-
   const label = o.label?.trim() || selfPane.role || selfPane.label;
-  const num = reserveTabMessageNum(tab.herdrSocket, tab.workspace, tab.tab);
-  const payload = [
-    '[HERDR_TRANSLATE_IN]',
-    `message_num: #${num}`,
-    // 已加载旧版技能的翻译者仍从 source_num 取展示编号。
-    `source_num: #${num}`,
-    `source_role: ${selfPane.role ?? label}`,
-    `source_label: ${label}`,
-    `source_tool: ${selfPane.tool}`,
-    `source_pane: ${selfPane.pane}`,
-    `source_terminal: ${selfPane.terminal}`,
-    `status: ${STATUS_LABEL[status]}`,
-    `kind: ${kind}`,
-    '',
-    message,
-    '[/HERDR_TRANSLATE_IN]',
-  ].join('\n');
-
-  herdr(['agent', 'prompt', liveTranslator.pane_id, payload], { socket: tab.herdrSocket });
-  recordTabMessage(tab.herdrSocket, tab.workspace, tab.tab, {
-    num,
-    pane: selfPane.pane,
-    terminal: selfPane.terminal,
-    role: selfPane.role,
-    label,
-    tool: selfPane.tool,
-    sessionId: selfPane.sessionId,
-    status,
-    kind,
-    lastSentAt: nowIso(),
+  const receipt = deliverPanelPrompt(tab.herdrSocket, liveTranslator, message, {
+    scope: ['translate', selfPane.pane, selfPane.terminal, selfPane.sessionId, selfPane.role, label, status, kind],
+    expectedSession: tab.translator.sessionId,
+    targetDisplay: translatorDisplay,
+    translation: { pane: selfPane.pane, terminal: selfPane.terminal, role: selfPane.role, label,
+      tool: selfPane.tool, sessionId: selfPane.sessionId, status, kind },
+    format: (body, attempt) => [
+      '[HERDR_TRANSLATE_IN]',
+      `message_num: #${attempt.translation.num}`,
+      // 已加载旧版技能的翻译者仍从 source_num 取展示编号。
+      `source_num: #${attempt.translation.num}`,
+      `source_role: ${selfPane.role ?? label}`,
+      `source_label: ${label}`,
+      `source_tool: ${selfPane.tool}`,
+      `source_pane: ${selfPane.pane}`,
+      `source_terminal: ${selfPane.terminal}`,
+      `status: ${STATUS_LABEL[status]}`,
+      `kind: ${kind}`,
+      `delivery_id: ${attempt.id}`,
+      '',
+      body,
+      '[/HERDR_TRANSLATE_IN]',
+    ].join('\n'),
+    onAccepted: (state, attempt) => recordTabMessage(state, attempt.translation),
   });
   out({
-    delivered: true,
-    messageNum: num,
-    sourceNum: num,
+    ...receipt,
+    sourceNum: receipt.messageNum,
     sourceLabel: label,
     sourceRole: selfPane.role,
     sourcePane: selfPane.pane,
+    sourceDisplay: selfPane.display,
     translatorPane: liveTranslator.pane_id,
+    translatorDisplay,
     translatorTool: liveTranslator.agent,
     status,
     kind,
@@ -192,24 +211,27 @@ function cmdSend(o) {
 
 function cmdReply(o) {
   const message = readMessage(o);
-  const tab = inspectTab(o);
+  const tab = tabWithConfirmedTranslations(o);
   const target = resolveReplyTarget(tab.senders, o.to);
   const liveTarget = agentInTab(tab, target);
+  const toDisplay = paneDisplay(target.pane, target.role);
   if (!liveTarget) {
-    throw new Error(`来源面板 ${target.pane}（#${target.num} ${target.label}）已关闭或会话身份已变更，回复未送达`);
+    throw new Error(`译文 #${target.num} 的来源面板 ${toDisplay} 已关闭或会话身份已变更，回复未送达`);
   }
-  if (liveTarget.agent_status === 'blocked') {
-    throw new Error(`来源面板 ${target.pane}（#${target.num} ${target.label}）正在等待交互（blocked），回复未送达`);
-  }
-  const payload = `[来自用户（经翻译者转述，回复译文 #${target.num}）]\n${message}`;
-  herdr(['agent', 'prompt', liveTarget.pane_id, payload], { socket: tab.herdrSocket });
-  markTabMessageReplied(tab.herdrSocket, tab.workspace, tab.tab, target.num, nowIso());
+  const receipt = deliverPanelPrompt(tab.herdrSocket, liveTarget, message, {
+    scope: ['translation-reply', target.num],
+    expectedSession: target.sessionId,
+    targetDisplay: toDisplay,
+    format: (body, attempt) => `[来自用户（经翻译者转述，回复译文 #${target.num}）]\n[HMS_DELIVERY ${attempt.id}]\n${body}`,
+    onAccepted: state => markTabMessageReplied(state, target.num, nowIso()),
+  });
   out({
-    delivered: true,
+    ...receipt,
     toNum: target.num,
     toLabel: target.label,
     toRole: target.role,
     toPane: liveTarget.pane_id,
+    toDisplay,
     toTool: liveTarget.agent,
   });
 }

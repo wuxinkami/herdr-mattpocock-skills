@@ -292,6 +292,11 @@ export function markDelivered(project, report) {
     WHERE id = ${report} AND delivered_at IS NULL;` });
 }
 
+export function isReportDelivered(project, report) {
+  const [row] = access(project, { query: sql`SELECT 1 FROM reports WHERE id = ${report} AND delivered_at IS NOT NULL` });
+  return Boolean(row);
+}
+
 export function pendingReports(project, id) {
   return access(project, { query: sql`SELECT reports.id, run_id AS run, task, role, reports.status, reports.summary, reports.result
     FROM reports JOIN runs ON runs.id = reports.run_id

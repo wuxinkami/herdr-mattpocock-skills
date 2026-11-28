@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { appendPromptInput } from './fixtures/prompt-history.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const skillsDir = path.join(repoRoot, 'skills');
@@ -46,6 +47,7 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
   fs.writeFileSync(stateFile, JSON.stringify(initial, null, 2));
   fs.writeFileSync(path.join(bin, 'herdr'), `#!${process.execPath}
     import fs from 'node:fs';
+    import { appendPromptInput } from ${JSON.stringify(new URL('./fixtures/prompt-history.mjs', import.meta.url).href)};
     const stateFile = ${JSON.stringify(stateFile)};
     const callsFile = ${JSON.stringify(callsFile)};
     const a = process.argv.slice(2);
@@ -90,6 +92,11 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
       const pane = findPane(a[2]);
       if (!pane) fail('pane_not_found', 'pane not found');
       result = { pane };
+    } else if (a[0] === 'pane' && a[1] === 'read') {
+      const pane = findPane(a[2]);
+      if (!pane) fail('pane_not_found', 'pane not found');
+      process.stdout.write(pane.screen || '');
+      process.exit(0);
     } else if (a[0] === 'pane' && a[1] === 'split') {
       const parent = findPane(a[a.indexOf('--pane') + 1]);
       if (!parent) fail('pane_not_found', 'parent pane not found');
@@ -126,11 +133,23 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
       const pane = findAgent(a[2]);
       if (!pane) fail('agent_not_found', 'agent not found');
       if (pane.agent_status === 'blocked') fail('agent_blocked', 'agent_blocked');
-      if (pane.reject_prompt) fail('agent_prompt_failed', 'prompt rejected');
-      const firstPrompt = !(pane.prompts?.length);
-      (pane.prompts ??= []).push(a[3]);
-      if (firstPrompt && pane.agent === 'agy') pane.agent_session = { value: 'agy-conv-' + pane.pane_id };
-      save();
+      if (pane.reject_prompt) fail('agent_not_found', 'prompt rejected');
+      if (pane.delay_prompt) {
+        pane.delayed_input = a[3];
+        save();
+        fail('timeout', 'prompt timed out during dispatch');
+      }
+      if (!pane.drop_prompt) {
+        const firstPrompt = !(pane.prompts?.length);
+        (pane.prompts ??= []).push(a[3]);
+        if (!pane.agent_session || (firstPrompt && pane.agent === 'agy' && pane.agent_session.value.startsWith('sess-'))) {
+          pane.agent_session = { value: (pane.agent === 'agy' ? 'agy-conv-' : 'conv-') + pane.pane_id };
+        }
+        appendPromptInput(${JSON.stringify(dir)}, pane.agent, pane.agent_session.value, a[3], {
+          queued: pane.agent_status === 'working', codexResponseItem: pane.codex_response_item,
+        });
+        save();
+      }
       result = { type: 'agent_prompted' };
     } else if (a[0] === 'pane' && a[1] === 'close') {
       const pane = findPane(a[2]);
@@ -170,10 +189,11 @@ function tabFixture(t, { panes, launches = {}, roles = {} } = {}) {
     ...process.env,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     HERDR_ENV: '1',
+    HOME: dir,
     XDG_STATE_HOME: path.join(dir, 'state'),
     HERDR_SOCKET_PATH: socket,
   };
-  for (const key of ['HERDR_SESSION', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'CODEX_THREAD_ID', 'CLAUDE_SESSION_ID']) {
+  for (const key of ['HERDR_SESSION', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'CODEX_THREAD_ID', 'CLAUDE_SESSION_ID', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR']) {
     delete baseEnv[key];
   }
 
@@ -206,7 +226,8 @@ test('通过技能目录软链接调用翻译者可发送新译文、回传旧�
   const translator = 'w1:p-translator';
   const f = tabFixture(t, {
     panes: [
-      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle' },
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle',
+        codex_response_item: true },
       { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle' },
     ],
   });
@@ -236,7 +257,7 @@ test('通过技能目录软链接调用翻译者可发送新译文、回传旧�
   assert.equal(reply.toNum, 1);
   assert.equal(reply.toPane, source);
   assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === source).prompts, [
-    '[来自用户（经翻译者转述，回复译文 #1）]\n同意',
+    `[来自用户（经翻译者转述，回复译文 #1）]\n[HMS_DELIVERY ${reply.deliveryId}]\n同意`,
   ]);
 
   const tab = f.runScript(linked, ['tab'], { pane: translator });
@@ -362,6 +383,7 @@ test('手动打开的翻译者登记后被 HMS 直接复用，且作为借用面
 
 test('每条译文独立编号并回传对应的回复，同一面板有多条待回复时要求指定编号', t => {
   const f = tabFixture(t, {
+    launches: { [process.execPath]: { agent: 'codex' } },
     panes: [
       { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-sec', agent: 'codex', agent_status: 'idle', agent_session: { value: 'sec-sess' } },
       { pane_id: 'w1:p-manual', workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-manual', agent: 'codex', agent_status: 'idle', name: 'my-codex' },
@@ -389,6 +411,8 @@ test('每条译文独立编号并回传对应的回复，同一面板有多条�
   assert.equal(s1.messageNum, 1);
   assert.equal(s1.sourceRole, 'grill');
   assert.equal(s1.translatorPane, 'w1:p-agy');
+  assert.equal(s1.translatorDisplay, 'w1:p-agy（翻译者）');
+  assert.equal(s1.sourceDisplay, `${grill.pane}（grill）`);
 
   const s2 = f.runTr(['send', '--status', 'waiting_reply'], { pane: pm.pane, input: '已完成票 #1，含 `code`\n等待确认合并', withProject: false });
   assert.equal(s2.messageNum, 2);
@@ -416,6 +440,7 @@ test('每条译文独立编号并回传对应的回复，同一面板有多条�
   // 先回新一条 grill 消息，第一条仍等待回复。随后按身份回第一条。
   const newer = f.runTr(['reply', '--to', '#3', '--message', '先答 Q2'], { pane: 'w1:p-agy', withProject: false });
   assert.equal(newer.toPane, grill.pane);
+  assert.equal(newer.toDisplay, `${grill.pane}（grill）`);
   assert.equal(newer.toNum, 3);
   assert.deepEqual(f.runTr(['tab'], { pane: 'w1:p-agy' }).senders.map(s => [s.num, s.status]), [
     [1, 'waiting_reply'], [2, 'waiting_reply'], [3, 'replied'], [4, 'waiting_reply'],
@@ -427,14 +452,15 @@ test('每条译文独立编号并回传对应的回复，同一面板有多条�
   assert.equal(r1.toNum, 1);
   const r3 = f.runTr(['reply', '--message', '懂了，继续'], { pane: 'w1:p-agy', withProject: false });
   assert.equal(r3.toPane, 'w1:p-manual');
+  assert.equal(r3.toDisplay, 'w1:p-manual');
   assert.equal(r3.toNum, 4);
 
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), '[来自用户（经翻译者转述，回复译文 #2）]\n可以合并');
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), `[来自用户（经翻译者转述，回复译文 #2）]\n[HMS_DELIVERY ${r2.deliveryId}]\n可以合并`);
   assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === grill.pane).prompts.slice(-2), [
-    '[来自用户（经翻译者转述，回复译文 #3）]\n先答 Q2',
-    '[来自用户（经翻译者转述，回复译文 #1）]\n选方案 A',
+    `[来自用户（经翻译者转述，回复译文 #3）]\n[HMS_DELIVERY ${newer.deliveryId}]\n先答 Q2`,
+    `[来自用户（经翻译者转述，回复译文 #1）]\n[HMS_DELIVERY ${r1.deliveryId}]\n选方案 A`,
   ]);
-  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p-manual').prompts.at(-1), '[来自用户（经翻译者转述，回复译文 #4）]\n懂了，继续');
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p-manual').prompts.at(-1), `[来自用户（经翻译者转述，回复译文 #4）]\n[HMS_DELIVERY ${r3.deliveryId}]\n懂了，继续`);
 
   // 翻译者 blocked 时发信明确报错；目标面板 terminal_id 变更时回传拒绝防错投。
   f.mutateState(s => {
@@ -466,6 +492,140 @@ test('Herdr 拒绝待译消息时不产生待回复记录，重试后以新编�
   assert.equal(retry.delivered, true);
   assert.equal(retry.messageNum, 2);
   assert.deepEqual(f.runTr(['tab'], { pane: translator }).senders.map(s => [s.num, s.status]), [[2, 'completed']]);
+});
+
+test('Herdr 接受回复但目标输入为空时保持待回复', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'agy', agent_status: 'idle', drop_prompt: true },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle' },
+    ],
+  });
+  f.runTr(['register'], { pane: translator });
+  const sent = f.runTr(['send', '--message', '测试提问'], { pane: source });
+  assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === source).prompts, undefined);
+
+  const reply = f.runTr(['reply', '--to', String(sent.messageNum), '--message', '无业务探针'], { pane: translator });
+  assert.equal(reply.delivered, false);
+  assert.equal(reply.submitted, true);
+  assert.equal(reply.deliveryStatus, 'unconfirmed');
+  assert.match(reply.note, /尚未确认/);
+  assert.deepEqual(f.state().sessions.main.panes.find(p => p.pane_id === source).prompts, undefined);
+  assert.equal(f.runTr(['tab'], { pane: translator }).senders[0].status, 'waiting_reply');
+});
+
+test('agy 查询窗口显示为空闲时先阻止写入，支持窄面板折行，关闭后原命令可发送', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle' },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'done',
+        screen: 'Context usage\n  (1–27 of 30 lines)\n\n  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close\n? for shortcuts' },
+    ],
+  });
+  f.runTr(['register'], { pane: translator });
+  f.clearCalls();
+  const args = ['send', '--message', '无业务探针'];
+  const verifyBlocked = () => {
+    const blocked = f.runTr(args, { pane: source, expected: 1 });
+    assert.match(blocked.stderr, /w1:p-translator（翻译者）.*查询窗口.*Esc/);
+  };
+  verifyBlocked();
+  f.mutateState(s => {
+    const pane = s.sessions.main.panes.find(p => p.pane_id === translator);
+    pane.agent_status = 'idle';
+    pane.screen = '  ↑/↓ Scroll · pgup/pgdown Pa\nge\nctrl+end Bottom · ctrl+home T\nop\nesc Close\n● 0 active   Ctx 3%';
+  });
+  verifyBlocked();
+  f.mutateState(s => {
+    const pane = s.sessions.main.panes.find(p => p.pane_id === translator);
+    pane.screen = '  ↑/↓ Scroll\n  pgup/pgdown P\n  ctrl+end Bott\n  ctrl+home Top\n  esc Close\nCtx 3%';
+  });
+  verifyBlocked();
+  assert.ok(!f.calls().some(c => c.args[0] === 'agent' && c.args[1] === 'prompt'));
+  f.mutateState(s => { s.sessions.main.panes.find(p => p.pane_id === translator).screen = '> '; });
+  const sent = f.runTr(args, { pane: source });
+  assert.equal(sent.delivered, true);
+  assert.equal(sent.translatorDisplay, 'w1:p-translator（翻译者）');
+  assert.equal(f.calls().filter(c => c.args[0] === 'agent' && c.args[1] === 'prompt').length, 1);
+});
+
+test('忙时按目标会话的队列确认，超时晚到后核对原回复且只提交一次', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'claude', agent_status: 'working', agent_session: { value: 'source-session' } },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle' },
+    ],
+  });
+  f.runTr(['register'], { pane: translator });
+  f.runTr(['send', '--message', '队列测试'], { pane: source });
+  f.clearCalls();
+  const queued = f.runTr(['reply', '--to', '1', '--message', '无业务探针一'], { pane: translator });
+  assert.equal(queued.delivered, true);
+  assert.equal(queued.evidence, 'claude-input');
+  assert.equal(queued.targetSessionId, 'source-session');
+  assert.ok(!f.calls().find(c => c.args[0] === 'agent' && c.args[1] === 'prompt').args.includes('--wait'));
+
+  f.runTr(['send', '--message', '超时测试'], { pane: source });
+  f.mutateState(s => {
+    const pane = s.sessions.main.panes.find(p => p.pane_id === source);
+    pane.agent_status = 'idle';
+    pane.delay_prompt = true;
+  });
+  f.clearCalls();
+  const args = ['reply', '--to', '2', '--message', '无业务探针二'];
+  const timedOut = f.runTr(args, { pane: translator });
+  assert.equal(timedOut.deliveryStatus, 'unconfirmed');
+  assert.equal(timedOut.submitError, 'timeout');
+  const late = f.state().sessions.main.panes.find(p => p.pane_id === source).delayed_input;
+  appendPromptInput(f.dir, 'claude', 'different-session', late, { queued: true });
+  appendPromptInput(f.dir, 'claude', 'source-session', late, { time: 0 });
+  appendPromptInput(f.dir, 'claude', 'source-session', `引用旧内容\n${late}`);
+  const wrongSession = f.runTr(args, { pane: translator });
+  assert.equal(wrongSession.delivered, false);
+  assert.equal(wrongSession.deliveryId, timedOut.deliveryId);
+  assert.equal(f.runTr(['tab'], { pane: translator }).senders[1].status, 'waiting_reply');
+  appendPromptInput(f.dir, 'claude', 'source-session', late);
+  const renewed = f.runTr(args, { pane: translator });
+  assert.equal(renewed.delivered, true);
+  assert.equal(renewed.deliveryId, timedOut.deliveryId);
+  assert.equal(renewed.reused, true);
+  assert.equal(f.runTr(['tab'], { pane: translator }).senders[1].status, 'replied');
+  assert.equal(f.calls().filter(c => c.args[0] === 'agent' && c.args[1] === 'prompt').length, 1);
+});
+
+test('收到迟到的待译消息后可按原编号回复，发件方复查不会重发或覆盖回复状态', t => {
+  const source = 'w1:p-source';
+  const translator = 'w1:p-translator';
+  const f = tabFixture(t, {
+    panes: [
+      { pane_id: source, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-source', agent: 'codex', agent_status: 'idle', agent_session: { value: 'source-native' } },
+      { pane_id: translator, workspace_id: 'w1', tab_id: 'w1:t1', terminal_id: 'term-translator', agent: 'agy', agent_status: 'idle',
+        agent_session: { value: 'target-native' }, delay_prompt: true },
+    ],
+  });
+  f.runTr(['register'], { pane: translator });
+  const args = ['send', '--kind', 'grill', '--message', '迟到的探针提问'];
+  const sent = f.runTr(args, { pane: source });
+  assert.equal(sent.delivered, false);
+  assert.equal(sent.submitError, 'timeout');
+  assert.deepEqual(f.runTr(['tab'], { pane: translator }).senders, []);
+
+  const input = f.state().sessions.main.panes.find(p => p.pane_id === translator).delayed_input;
+  appendPromptInput(f.dir, 'agy', 'target-native', input);
+  const reply = f.runTr(['reply', '--to', String(sent.messageNum), '--message', '迟到探针的回复'], { pane: translator });
+  assert.equal(reply.delivered, true);
+  const rechecked = f.runTr(args, { pane: source });
+  assert.equal(rechecked.deliveryId, sent.deliveryId);
+  assert.equal(rechecked.delivered, true);
+  assert.equal(rechecked.reused, true);
+  assert.equal(f.runTr(['tab'], { pane: translator }).senders[0].status, 'replied');
+  assert.equal(f.calls().filter(c => c.args[0] === 'agent' && c.args[1] === 'prompt' && c.args[2] === translator).length, 1);
 });
 
 test('秘书纯路由边界与领域术语表已落地', () => {

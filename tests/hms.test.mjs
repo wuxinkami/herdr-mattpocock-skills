@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { executionMetadata, makeSnapshot, renderPatch, stamp } from '../skills/herdr-mattpocock-skills/scripts/hms.mjs';
 import { commandProblems } from '../skills/herdr-mattpocock-skills/scripts/routing.mjs';
-import { stateFile } from '../skills/herdr-mattpocock-skills/scripts/store.mjs';
+import { pendingReports, stateFile } from '../skills/herdr-mattpocock-skills/scripts/store.mjs';
+import { appendPromptInput } from './fixtures/prompt-history.mjs';
 
 const skillsDir = fileURLToPath(new URL('../skills/', import.meta.url));
 const hms = path.join(skillsDir, 'herdr-mattpocock-skills/scripts/hms.mjs');
@@ -43,6 +44,7 @@ function fixture(t, { tool = {}, role = {}, output, fail = false } = {}) {
   const calls = path.join(dir, 'herdr-calls.jsonl');
   fs.writeFileSync(path.join(bin, 'herdr'), `#!${process.execPath}
     import fs from 'node:fs';
+    import { appendPromptInput } from ${JSON.stringify(new URL('./fixtures/prompt-history.mjs', import.meta.url).href)};
     const a = process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(a)+'\\n');
     if (a[0] === 'session' && a[1] === 'list') {
@@ -70,6 +72,12 @@ function fixture(t, { tool = {}, role = {}, output, fail = false } = {}) {
       console.error(JSON.stringify({error:{code:'agent_prompt_stalled',message:'no first prompt activity'}}));
       process.exit(1);
     }
+    if (a[0] === 'agent' && a[1] === 'prompt') {
+      if (a[2] === 'w1:parent') {
+        appendPromptInput(${JSON.stringify(dir)}, 'codex', 'main-session', a[3]);
+      }
+      result = {type:'agent_prompted'};
+    }
     if (a[0] === 'agent' && a[1] === 'get') {
       if (a[2] !== 'w1:child' && a[2] !== 'w1:parent') process.exit(1);
       if (a[2] === 'w1:child' && process.env.HMS_TEST_FAIL_START) process.exit(1);
@@ -96,9 +104,11 @@ function fixture(t, { tool = {}, role = {}, output, fail = false } = {}) {
       pm: { tool: 'mock', model: 'requested-alias', effort: 'max', carrier: 'herdr' },
     },
   }));
-  const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HERDR_ENV: '1', XDG_STATE_HOME: path.join(dir, 'state'),
+  const env = { ...process.env, HOME: dir, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HERDR_ENV: '1', XDG_STATE_HOME: path.join(dir, 'state'),
     HERDR_SOCKET_PATH: socket, HERDR_PANE_ID: 'w1:other', HERDR_WORKSPACE_ID: 'w1', CODEX_THREAD_ID: 'main-session' };
   delete env.HERDR_SESSION;
+  delete env.CODEX_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
   const command = args => [hms, ...args, '--project', project];
   const run = (args, expected = 0) => {
     const res = spawnSync(process.execPath, command(args), { cwd: project, env, encoding: 'utf8' });
@@ -528,12 +538,12 @@ test('派工补发、回报与关闭全部直接走 Herdr，不创建 inbox 或�
   const f = fixture(t);
   f.run(['prompt', 'w1:child', '--prompt', '继续核实，不另写报告']);
   const address = 'hms:' + Buffer.from(JSON.stringify({ pane: 'w1:parent', task: '780' })).toString('base64url');
-  f.run(['notify', '--to', address, '--task', '780', '--role', 'wayfinder', '--status', 'completed', '--summary', '已确认，直接回报']);
+  const receipt = f.run(['notify', '--to', address, '--task', '780', '--role', 'wayfinder', '--status', 'completed', '--summary', '已确认，直接回报']);
   assert.match(f.run(['notify', '--to', address, '--task', '781', '--role', 'wayfinder', '--status', 'completed', '--summary', '错票'], 1).stderr, /不符/);
   f.run(['close', 'w1:child', '--takeover']);
   const prompts = f.sent().filter(c => c[0] === 'agent' && c[1] === 'prompt');
   assert.equal(prompts[0][3], '继续核实，不另写报告');
-  assert.equal(prompts[1][3], 'HERDR_RESULT task=780 status=completed role=wayfinder summary=已确认，直接回报');
+  assert.equal(prompts[1][3], `HERDR_RESULT task=780 status=completed role=wayfinder summary=已确认，直接回报\n\n[HMS_DELIVERY ${receipt.deliveryId}]`);
   assert.deepEqual(files(f.project), [f.config]);
 });
 
@@ -762,6 +772,7 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
   fs.writeFileSync(stateFile, JSON.stringify({ sessions: initialSessions }, null, 2));
   fs.writeFileSync(path.join(bin, 'herdr'), `#!${process.execPath}
     import fs from 'node:fs';
+    import { appendPromptInput } from ${JSON.stringify(new URL('./fixtures/prompt-history.mjs', import.meta.url).href)};
     const stateFile = ${JSON.stringify(stateFile)};
     const callsFile = ${JSON.stringify(callsFile)};
     const a = process.argv.slice(2);
@@ -845,7 +856,7 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
       const pane = findPane(a[2]);
       if (!pane) fail('pane_not_found', 'pane not found');
       const launch = session.launches?.[a[3].split(' ', 1)[0]];
-      pane.agent = launch?.agent ?? 'mock';
+      pane.agent = launch?.agent ?? 'codex';
       pane.agent_status = 'idle';
       const words = a[3].split(' ');
       const resumed = words[1] === 'resume' ? words.at(-1) : words[1] === '--resume' ? words[2] : null;
@@ -869,6 +880,7 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
         fail('agent_blocked', 'agent_blocked');
       }
       (pane.prompts ??= []).push(a[3]);
+      if (!pane.dropInput) appendPromptInput(${JSON.stringify(dir)}, pane.agent, pane.agent_session?.value, a[3], { queued: pane.agent_status === 'working' });
       save();
       result = { type: 'agent_prompted' };
     } else if (a[0] === 'agent' && a[1] === 'wait') {
@@ -906,8 +918,8 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
       ...roles,
     },
   }));
-  const baseEnv = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HERDR_ENV: '1', XDG_STATE_HOME: path.join(dir, 'state') };
-  for (const key of ['HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'CODEX_THREAD_ID', 'CLAUDE_SESSION_ID']) {
+  const baseEnv = { ...process.env, HOME: dir, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HERDR_ENV: '1', XDG_STATE_HOME: path.join(dir, 'state') };
+  for (const key of ['HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'CODEX_THREAD_ID', 'CLAUDE_SESSION_ID', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR']) {
     delete baseEnv[key];
   }
   Object.assign(baseEnv, extraEnv);
@@ -1635,10 +1647,24 @@ test('hms ops 批量委托、业务回报直达、按原单报障及延迟关窗
   const bePane = f.state().sessions.main.panes.find(p => p.pane_id === beRes.pane);
   assert.ok(bePane.prompts[0].endsWith(longPrompt));
   const beNotifyTo = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(bePane.prompts[0])[1];
-  const beNotified = f.run(['notify', '--to', beNotifyTo, '--task', 'be-1', '--role', 'backend', '--status', 'completed', '--summary', '接口完成'], { env: pmEnv });
+  f.mutateState(s => { s.sessions.main.panes.find(p => p.pane_id === pm.pane).dropInput = true; });
+  const beReport = ['notify', '--to', beNotifyTo, '--task', 'be-1', '--role', 'backend', '--status', 'completed', '--summary', '接口完成'];
+  const pending = f.run(beReport, { env: pmEnv });
+  assert.equal(pending.submitted, true);
+  assert.equal(pending.deliveryStatus, 'unconfirmed');
+  assert.deepEqual(pendingReports(f.project, team.round).map(r => r.id), [pending.report]);
+  const pmPane = f.state().sessions.main.panes.find(p => p.pane_id === pm.pane);
+  const submitted = pmPane.prompts.at(-1);
+  appendPromptInput(f.dir, pmPane.agent, pmPane.agent_session.value, submitted);
+  const beNotified = f.run(beReport, { env: pmEnv });
   assert.equal(beNotified.delivered, true);
   assert.equal(beNotified.to, pm.pane);
-  assert.match(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.at(-1), /HERDR_RESULT[\s\S]*接口完成/);
+  assert.equal(beNotified.deliveryId, pending.deliveryId);
+  assert.equal(beNotified.reused, true);
+  assert.match(submitted, /HERDR_RESULT[\s\S]*接口完成/);
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === pm.pane).prompts.length, pmPane.prompts.length);
+  assert.deepEqual(pendingReports(f.project, team.round), []);
+  f.mutateState(s => { delete s.sessions.main.panes.find(p => p.pane_id === pm.pane).dropInput; });
   // 秘书面板仍只有当初那 1 条 HMS_OPS 唤醒，未被实现者回报打扰。
   assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === 'w1:p4').prompts.length, 1);
 

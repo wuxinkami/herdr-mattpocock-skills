@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { commandProblems, configuredRoles, configuredTools, currentRole, isRolePlaceholder, isSet, modeOptions, projectConfigPath, projectRoot, readRouting, roleSkills, toolId } from './routing.mjs';
 import { isShortReference, loadReference, saveReference } from './references.mjs';
-import { clearTabTranslator, findLiveSenders, readTabState, registerTabTranslator } from './tab-state.mjs';
+import { clearTabTranslator, findLiveSenders, readTabState, registerTabTranslator, updateTabState } from './tab-state.mjs';
+import { dstSessionSnapshot, promptFingerprint, promptHistoryProfile, promptInputReader } from './prompt-evidence.mjs';
 import * as store from './store.mjs';
 
 export const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -51,6 +52,11 @@ export const stamp = (d = new Date()) => `${d.getFullYear()}${pad(d.getMonth() +
 const out = data => process.stdout.write(`${typeof data === 'string' ? data : JSON.stringify(data, null, 2)}\n`);
 const oneLine = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 const cell = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\r\n?|\n/g, ' ');
+
+export function paneDisplay(pane, role) {
+  if (!role) return pane;
+  return `${pane}（${role === 'translator' ? '翻译者' : role}）`;
+}
 export const shellQuote = a => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
 const shellJoin = argv => argv.map(shellQuote).join(' ');
 
@@ -677,8 +683,8 @@ function selectedSocket(o, ref) {
   return socket;
 }
 
-export function agentInfo(socket, target) {
-  const res = herdr(['agent', 'get', target], { socket, allowFail: true })?.result;
+export function agentInfo(socket, target, timeout) {
+  const res = herdr(['agent', 'get', target], { socket, allowFail: true, timeout })?.result;
   if (!res) return null;
   const a = typeof res.agent === 'object' && res.agent !== null ? res.agent : res;
   if (!a.agent_status) return null;
@@ -755,13 +761,13 @@ function ancestorPids(pid = process.pid, stopAtCodexServer = false) {
   return ids;
 }
 
-function paneProcessInfo(socket, pane) {
-  return herdr(['pane', 'process-info', '--pane', pane], { socket, allowFail: true })?.result?.process_info;
+function paneProcessInfo(socket, pane, timeout) {
+  return herdr(['pane', 'process-info', '--pane', pane], { socket, allowFail: true, timeout })?.result?.process_info;
 }
 
-function claudePanelSession(socket, pane) {
+function claudePanelSession(socket, pane, timeout) {
   const profile = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  const processes = paneProcessInfo(socket, pane)?.foreground_processes ?? [];
+  const processes = paneProcessInfo(socket, pane, timeout)?.foreground_processes ?? [];
   const ids = new Set();
   for (const { pid } of processes) {
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
@@ -802,18 +808,10 @@ function dstPanelSession(socket, pane) {
 }
 
 function dstHeader(sessionId, cwd) {
-  if (!sessionId) return {};
-  const read = spawnSync('dst', ['session', 'show', sessionId, '--output-format', 'json'], {
-    cwd, encoding: 'utf8', timeout: 4000, maxBuffer: 8 * 1024 * 1024,
-  });
-  try {
-    if (read.status !== 0) return {};
-    const reply = JSON.parse(read.stdout);
-    if (!reply.ok || reply.data?.session?.id !== sessionId) return {};
-    const events = reply.data.events.slice(reply.data.inheritedEventCount ?? 0);
-    const config = events.findLast(event => event.type === 'request/header')?.data?.header?.config;
-    return config?.model ? { model: config.provider ? `${config.provider}/${config.model}` : config.model, effort: config.reasoningEffort } : {};
-  } catch { return {}; }
+  const snapshot = dstSessionSnapshot(sessionId, cwd);
+  const events = snapshot?.events.slice(snapshot.inheritedEventCount ?? 0);
+  const config = events?.findLast(event => event.type === 'request/header')?.data?.header?.config;
+  return config?.model ? { model: config.provider ? `${config.provider}/${config.model}` : config.model, effort: config.reasoningEffort } : {};
 }
 
 function agentList(socket) {
@@ -1124,15 +1122,15 @@ function agentMetadata(a, sessionId = reportedSessionId(a)) {
   return { observedTool: a?.agent, sessionId, model: header.model || a?.agent_model?.value, effort: header.effort || a?.agent_effort?.value };
 }
 
-export function panelSessionId(socket, agent) {
+export function panelSessionId(socket, agent, timeout) {
   if (agent.agent === 'codex') {
-    const visible = herdr(['pane', 'read', agent.pane_id, '--source', 'visible', '--lines', '2'], { socket, allowFail: true })?.raw;
+    const visible = herdr(['pane', 'read', agent.pane_id, '--source', 'visible', '--lines', '2'], { socket, allowFail: true, timeout })?.raw;
     const ids = codexStatusThreadIds(visible);
     if (ids.size === 1) return ids.values().next().value;
   }
   const id = reportedSessionId(agent);
   if (validSessionId(id)) return id;
-  if (['claude', 'claude-code'].includes(agent.agent)) return claudePanelSession(socket, agent.pane_id);
+  if (['claude', 'claude-code'].includes(agent.agent)) return claudePanelSession(socket, agent.pane_id, timeout);
 }
 
 function afterFirstPrompt(socket, initial, waitForId) {
@@ -1157,16 +1155,30 @@ function memberRecorded(team, sessionId, tool) {
     .some(m => m.sessionId === sessionId && nativeTool(m.tool) === nativeTool(tool));
 }
 
-function submitPanelPrompt(socket, agent, prompt, confirmStart) {
-  if (agent.agent_status === 'blocked') return false;
-  const args = ['agent', 'prompt', agent.pane_id, prompt];
-  if (confirmStart) {
-    if (!['idle', 'done'].includes(agent.agent_status)) throw new Error('面板尚未空闲，无法核对首条任务是否开始');
-    // 从空闲提交时，Herdr 先验证有新活动。若首个回合很快结束，idle/done 也能接住回执。
-    args.push('--wait', '--until', 'working', '--until', 'blocked', '--until', 'idle', '--until', 'done', '--timeout', '8000');
+function promptHerdr(socket, target, text, { waitMs, timeout, targetDisplay = target.pane_id } = {}) {
+  const pane = target.pane_id;
+  if (['agy', 'antigravity_cli'].includes(target.agent)) {
+    const footer = herdr(['pane', 'read', pane, '--source', 'detection', '--lines', '10'],
+      { socket, allowFail: true, timeout: 1000 })?.raw;
+    // agy's /usage and /context viewers can look idle to Herdr and wrap their controls in narrow panes.
+    if (/^\s*↑\/↓\s+Scroll\b[\s\S]*\bpgup\/pgdown\b[\s\S]*\besc Close\b/im.test(footer ?? '')) {
+      const error = new Error(`${targetDisplay} 正在显示 agy 查询窗口。请在该面板按 Esc 关闭窗口后重新发送`);
+      error.code = 'agy_view_open';
+      throw error;
+    }
   }
+  const args = ['agent', 'prompt', pane, text];
+  if (waitMs !== undefined) {
+    args.push('--wait', '--until', 'working', '--until', 'blocked', '--until', 'idle', '--until', 'done', '--timeout', String(waitMs));
+  }
+  return herdr(args, { socket, timeout });
+}
+
+function submitStartupPrompt(socket, agent, prompt, confirmStart) {
+  if (agent.agent_status === 'blocked') return false;
+  if (confirmStart && !['idle', 'done'].includes(agent.agent_status)) throw new Error('面板尚未空闲，无法核对首条任务是否开始');
   try {
-    herdr(args, { socket, timeout: confirmStart ? 10000 : undefined });
+    promptHerdr(socket, agent, prompt, confirmStart ? { waitMs: 8000, timeout: 10000 } : {});
     return true;
   } catch (err) {
     if (err.code === 'agent_blocked') return false;
@@ -1175,6 +1187,98 @@ function submitPanelPrompt(socket, agent, prompt, confirmStart) {
     }
     throw err;
   }
+}
+
+export function observePanelPrompt(socket, target, attempt, waitMs = 0) {
+  const { pane_id: pane, terminal_id: terminal, workspace_id: workspace, tab_id: tab, agent: tool } = target;
+  const profile = promptHistoryProfile(tool, paneProcessInfo(socket, pane, 1000)?.foreground_processes);
+  if (!profile) return;
+  const readInput = promptInputReader(profile, attempt, target.foreground_cwd || target.cwd);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const current = agentInfo(socket, pane, 1000);
+    if (current && (current.terminal_id !== terminal || current.agent !== tool ||
+        current.workspace_id !== workspace || current.tab_id !== tab)) return;
+    const id = current && panelSessionId(socket, current, 1000);
+    if (id && attempt.sessionId && id !== attempt.sessionId) return;
+    const evidence = id && readInput(id);
+    if (evidence) return { targetSessionId: id, evidence };
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    sleep(Math.min(200, remaining));
+  }
+}
+
+function tagPrompt(body, attempt) {
+  return `${body}\n\n[HMS_DELIVERY ${attempt.id}]`;
+}
+
+// Persist the attempt before writing to the PTY so a timeout can be reconciled without a second submission.
+export function deliverPanelPrompt(socket, target, body, {
+  scope, format, translation, expectedSession, alreadyAccepted, onAccepted, submitTimeout = 1500, targetDisplay = target.pane_id,
+} = {}) {
+  const { pane_id: pane, terminal_id: terminal, workspace_id: workspace, tab_id: tab, agent: tool } = target;
+  const sessionId = panelSessionId(socket, target, 1000);
+  if (expectedSession && sessionId !== expectedSession) throw new Error(`面板 ${targetDisplay} 的目标会话已变更或无法核对`);
+  if (!terminal || !workspace || !tab || !tool) throw new Error(`面板 ${targetDisplay} 缺少投递所需的会话坐标`);
+  const key = crypto.createHash('sha256').update(JSON.stringify([pane, terminal, tool, scope, body])).digest('hex');
+  let text;
+  const { result } = updateTabState(socket, workspace, tab, state => {
+    if (alreadyAccepted?.()) return null;
+    const pending = state.pendingDeliveries[key];
+    if (pending) return { attempt: pending, reused: true };
+    if (target.agent_status === 'blocked') {
+      const error = new Error(`面板 ${targetDisplay} 正在等待交互（blocked）`);
+      error.code = 'agent_blocked';
+      throw error;
+    }
+    const entry = { id: crypto.randomUUID(), pane, terminal, tool, sessionId: sessionId ?? null,
+      startedAt: Date.now(), submitted: null, tagged: Boolean(format) };
+    if (translation) entry.translation = {
+      ...translation, num: state.nextSenderNum++, lastSentAt: new Date(entry.startedAt).toISOString(),
+    };
+    text = format ? format(body, entry) : body;
+    entry.fingerprint = promptFingerprint(text);
+    state.pendingDeliveries[key] = entry;
+    return { attempt: entry, reused: false };
+  });
+  if (!result) return { delivered: true, deliveryStatus: 'accepted', reused: true };
+  const { attempt, reused } = result;
+  const changeAttempt = mutate => updateTabState(socket, workspace, tab, state => {
+    if (state.pendingDeliveries[key]?.id === attempt.id) mutate(state, state.pendingDeliveries[key]);
+  });
+  if (!reused) {
+    const wait = ['idle', 'done'].includes(target.agent_status);
+    try {
+      const result = promptHerdr(socket, target, text, {
+        targetDisplay, waitMs: wait ? submitTimeout : undefined, timeout: wait ? submitTimeout + 500 : 5000,
+      });
+      if (result?.result?.type === 'agent_prompted') attempt.submitted = true;
+    } catch (err) {
+      if (['agy_view_open', 'agent_blocked', 'agent_not_found', 'pane_not_found', 'invalid_params', 'ENOENT', 'E2BIG'].includes(err.code)) {
+        changeAttempt(state => { delete state.pendingDeliveries[key]; });
+        throw err;
+      }
+      attempt.submitError = err.code ?? 'herdr_error';
+    }
+    changeAttempt((_, pending) => { pending.submitted = attempt.submitted; pending.submitError = attempt.submitError; });
+  }
+  const receipt = {
+    deliveryId: attempt.id, submitted: attempt.submitted, delivered: false, deliveryStatus: 'unconfirmed',
+    ...(attempt.translation ? { messageNum: attempt.translation.num } : {}),
+    ...(attempt.submitError ? { submitError: attempt.submitError } : {}),
+    ...(reused ? { reused: true } : {}),
+  };
+  const acceptance = attempt.acceptance ?? observePanelPrompt(socket, target, attempt, reused ? 0 : 3000);
+  if (acceptance) {
+    changeAttempt(state => {
+      onAccepted?.(state, attempt);
+      delete state.pendingDeliveries[key];
+    });
+    return { ...receipt, ...acceptance, delivered: true, deliveryStatus: 'accepted' };
+  }
+  const submitted = receipt.submitted ? 'Herdr 已提交，' : '';
+  return { ...receipt, note: `${submitted}目标消息尚未确认。使用相同命令可核对原投递。` };
 }
 
 export function executionMetadata(stdout = '', stderr = '', tool) {
@@ -1356,7 +1460,7 @@ export function inspectTab(o = {}) {
     const cwd = p.foreground_cwd || p.cwd || null;
     const label = identity.role || p.name || (cwd ? path.basename(cwd) : null) || p.agent;
     return {
-      pane: p.pane_id, terminal: p.terminal_id, self: isSelf,
+      pane: p.pane_id, display: paneDisplay(p.pane_id, identity.role), terminal: p.terminal_id, self: isSelf,
       role: identity.role, roleLabel: identity.role ? (ROLE_USE[identity.role] ?? identity.role) : null,
       label, source: identity.source, round: identity.round, run: identity.run, task: identity.task,
       tool: p.agent, status: p.agent_status ?? 'unknown', sessionId: sid, name: p.name ?? null,
@@ -1754,7 +1858,7 @@ function executeSpawn(o, {
           context, role, task: o.task, parent: parentAddress, self: address,
           secretary: secretaryAddress, replyToRole: replyTarget.role, cwd: existingRun.cwd, body: o.prompt,
         });
-        delivered = submitPanelPrompt(existingSocket, agent, retryPrompt, !recorded);
+        delivered = submitStartupPrompt(existingSocket, agent, retryPrompt, !recorded);
         if (delivered) ({ agent, sessionId } = afterFirstPrompt(existingSocket, agent, !recorded));
       } else if (!recorded) {
         ({ agent, sessionId } = afterFirstPrompt(existingSocket, agent, true));
@@ -1848,7 +1952,7 @@ function executeSpawn(o, {
       context, role, task: o.task, parent: parentAddress, self: address,
       secretary: secretaryAddress, replyToRole: replyTarget.role, cwd, body: o.prompt,
     });
-    report.delivered = submitPanelPrompt(socket, agent, prompt, confirmStart);
+    report.delivered = submitStartupPrompt(socket, agent, prompt, confirmStart);
     if (report.delivered && (confirmStart || !reused)) ({ agent, sessionId } = afterFirstPrompt(socket, agent, confirmStart));
     if (!report.delivered) report.prompt = prompt;
   } catch (err) {
@@ -1948,8 +2052,11 @@ function cmdPrompt(o) {
   } else if (panelCtx.targetIsSecretary && panelCtx.team && !isCallerRoundSecretary(o, panelCtx.team, null)) {
     throw new Error('禁止非秘书成员向秘书发送普通 prompt（开发/业务确认请在当前面板或经 PM 直接向用户提问；需要开/关显式面板请使用 hms ops spawn / hms ops close）');
   }
-  const confirmStart = Boolean(pending && !already);
-  if (!submitPanelPrompt(socket, live, o.prompt, confirmStart)) throw new Error(`${live.pane_id} 正在等待交互`);
+  if (!pending || (already && (!run || run.startup === 'started'))) {
+    return out({ target: live.pane_id, ...deliverPanelPrompt(socket, live, o.prompt, { scope: 'prompt' }) });
+  }
+  const confirmStart = !already;
+  if (!submitStartupPrompt(socket, live, o.prompt, confirmStart)) throw new Error(`${live.pane_id} 正在等待交互`);
   const result = { target: live.pane_id, delivered: true };
   if (confirmStart || (run && run.startup !== 'started')) {
     const { agent, sessionId } = afterFirstPrompt(socket, live, confirmStart);
@@ -2052,28 +2159,25 @@ function cmdNotify(o) {
   const target = owner ? { ...ref, ...owner, session: owner.session } : ref;
   const selected = o.herdrSession && selectedSocket(o, target);
   const report = run && store.recordReport(ref.project, run.id, { ...o, deliveryMode: 'push' });
-  if (report?.deliveredAt) return out({ delivered: true, report: report.id, task: o.task, reused: true });
+  if (report?.deliveredAt) return out({ delivered: true, deliveryStatus: 'accepted', report: report.id, task: o.task, reused: true });
   requireHerdr();
   const socket = selected || targetSocket(o, target);
   const text = `HERDR_RESULT task=${o.task} status=${o.status} role=${o.role}${o.result ? ' result=' + o.result : ''} summary=${o.summary}`;
   const deadline = Date.now() + Math.min(waitMs, 60000);
   for (;;) {
     const live = panelTarget(socket, target);
-    if (owner?.sessionId) {
-      const id = panelSessionId(socket, live);
-      if (id && id !== owner.sessionId) throw new Error('业务负责人的原生会话已变更，回报留在 SQLite');
-    }
-    if (live.agent_status !== 'blocked') {
-      try {
-        herdr(['agent', 'prompt', live.pane_id, text], { socket, timeout: waitMs ? Math.max(1, deadline - Date.now()) : 5000 });
-        if (report) store.markDelivered(ref.project, report.id);
-        out({ delivered: true, to: live.pane_id, task: o.task, report: report?.id });
-        return;
-      } catch (err) {
-        if (err.code === 'ETIMEDOUT') throw new Error('Herdr 提交回执超时，先核对业务负责人是否已收到本任务结果');
-        if (err.code !== 'agent_blocked' && !err.message.includes('agent_blocked')) {
-          throw new Error(`回报未送达：${err.message}`);
-        }
+    try {
+      const receipt = deliverPanelPrompt(socket, live, text, {
+        scope: ['notify', report?.id], format: tagPrompt, expectedSession: ownerSession ?? ref.session,
+        submitTimeout: waitMs ? Math.max(1, Math.min(1500, deadline - Date.now())) : 1500,
+        alreadyAccepted: report ? () => store.isReportDelivered(ref.project, report.id) : undefined,
+        onAccepted: report ? () => store.markDelivered(ref.project, report.id) : undefined,
+      });
+      out({ ...receipt, to: live.pane_id, task: o.task, report: report?.id });
+      return;
+    } catch (err) {
+      if (err.code !== 'agent_blocked' && !err.message.includes('agent_blocked')) {
+        throw new Error(`回报未送达：${err.message}`);
       }
     }
     const remaining = deadline - Date.now();
@@ -2179,12 +2283,12 @@ function applyConfigDeltaToRound(team, delta) {
 function notifySecretary(team, senderSocket, line, explicitSecretary) {
   const sec = findLiveSecretaryPanel(team, senderSocket, explicitSecretary);
   if (!sec) return { notified: false, reason: 'secretary_offline' };
-  if (sec.live.agent_status === 'blocked') return { notified: false, reason: 'secretary_blocked', secretaryPane: sec.live.pane_id };
   try {
-    herdr(['agent', 'prompt', sec.live.pane_id, line], { socket: sec.socket, timeout: 5000 });
-    return { notified: true, secretaryPane: sec.live.pane_id };
+    const receipt = deliverPanelPrompt(sec.socket, sec.live, line, { scope: 'secretary', format: tagPrompt, expectedSession: team.secretary?.sessionId });
+    return receipt.delivered ? { notified: true, secretaryPane: sec.live.pane_id }
+      : { notified: false, reason: 'secretary_delivery_unconfirmed', secretaryPane: sec.live.pane_id };
   } catch (err) {
-    return { notified: false, reason: err.code || err.message, secretaryPane: sec.live.pane_id };
+    return { notified: false, reason: err.code === 'agent_blocked' ? 'secretary_blocked' : err.code || err.message, secretaryPane: sec.live.pane_id };
   }
 }
 

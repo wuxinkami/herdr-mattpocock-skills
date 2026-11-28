@@ -20,7 +20,7 @@ export function tabStateFile(socket, workspace, tab) {
 }
 
 function emptyState(socket, workspace, tab) {
-  return { socket, workspace, tab, translator: null, nextSenderNum: 1, senders: {} };
+  return { socket, workspace, tab, translator: null, nextSenderNum: 1, senders: {}, pendingDeliveries: {} };
 }
 
 function normalizeState(raw, socket, workspace, tab) {
@@ -32,6 +32,8 @@ function normalizeState(raw, socket, workspace, tab) {
     translator: raw.translator && typeof raw.translator === 'object' ? raw.translator : null,
     nextSenderNum: Number.isInteger(raw.nextSenderNum) && raw.nextSenderNum >= 1 ? raw.nextSenderNum : 1,
     senders: raw.senders && typeof raw.senders === 'object' && !Array.isArray(raw.senders) ? raw.senders : {},
+    pendingDeliveries: raw.pendingDeliveries && typeof raw.pendingDeliveries === 'object' && !Array.isArray(raw.pendingDeliveries)
+      ? raw.pendingDeliveries : {},
   };
 }
 
@@ -123,25 +125,16 @@ export function clearTabTranslator(socket, workspace, tab, { pane, terminal } = 
   return result;
 }
 
-export function reserveTabMessageNum(socket, workspace, tab) {
-  return updateTabState(socket, workspace, tab, state => state.nextSenderNum++).result;
+export function recordTabMessage(state, message) {
+  state.senders[`#${message.num}`] ??= message;
 }
 
-export function recordTabMessage(socket, workspace, tab, message) {
-  updateTabState(socket, workspace, tab, state => {
-    state.senders[`#${message.num}`] = message;
-  });
-}
-
-export function markTabMessageReplied(socket, workspace, tab, num, repliedAt) {
-  if (!fs.existsSync(tabStateFile(socket, workspace, tab))) return;
-  updateTabState(socket, workspace, tab, state => {
-    // 旧记录以终端为键，仍按记录中的编号回传。
-    const message = Object.values(state.senders).find(item => item.num === num);
-    if (!message) return;
-    message.status = 'replied';
-    message.lastRepliedAt = repliedAt;
-  });
+export function markTabMessageReplied(state, num, repliedAt) {
+  // 旧记录以终端为键，仍按记录中的编号回传。
+  const message = Object.values(state.senders).find(item => item.num === num);
+  if (!message) return;
+  message.status = 'replied';
+  message.lastRepliedAt = repliedAt;
 }
 
 export function findLiveSenders(state, livePanes) {

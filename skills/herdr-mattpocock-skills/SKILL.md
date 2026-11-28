@@ -85,9 +85,10 @@ hms notify --to "$reply_address" --task "$task" --role "$role" --status complete
 
 - 实际需要联系成员时用 `hms tab` 找同标签页的面板 ID。遇到面板找不到或无法使用时，凭原单号执行 `hms ops follow-up`，由秘书核对原单和面板。
 - `hms ops spawn` 锁定绝对 `cwd` 与完整 `prompt`。`--batch` 接收含 `role`、`task`、`prompt` 等字段的 JSON 数组，可附 `--set` / `--on` / `--off` / `--confirmed` 配置差量并绑定基准 `ctx:…`。`--reply-to` 只指定新成员的业务回报对象。省略时，`pm` / `translator` 默认静默回报给秘书，其余成员默认回报给提交者。
-- 秘书离线或等待交互时，命令会提示请求已入队、暂未唤醒秘书。发起方按现状告知用户，秘书恢复后用 `hms ops drain --round "$round"` 接手。
+- 唤醒尚未确认时，发起方按回执告知用户请求已入队。秘书恢复后用 `hms ops drain --round "$round"` 接手。
 - `hms spawn` 在秘书所属的 Herdr 标签页分屏。秘书用 `hms ops status [op:…] --round "$round"` 核对队列。`delivered: false` 时处理面板等待项后用原单号 `ops apply` 或 `prompt` 补发。`recorded: false` 时核实原生 ID 后用 `record add --run "$run"` 补登。重试原单优先复用原 `run` 与面板。
-- `hms notify` 先写入 SQLite。当业务收件人为本轮秘书（或传 `--silent`）时，自动静默记账、不向秘书发 prompt 唤醒、不进入 `pendingReports`；当业务收件人为 PM 等活跃负责人时，投递 `HERDR_RESULT` 唤醒对方（等待审批最多一分钟）。
+- `hms notify` 先写入 SQLite。业务收件人为本轮秘书或传 `--silent` 时静默记账，其他负责人接收 `HERDR_RESULT`。发送前可等待负责人处理审批，最多一分钟。
+- 普通 `hms prompt` 和非静默的 `hms notify` 以 `delivered: true` 表示目标会话已接收输入或排队。`submitted: true` 表示 Herdr 已提交。收到 `deliveryStatus: "unconfirmed"` 时，用原命令复查同一次投递。首次派工及启动补发按 Herdr 的启动活动和原生会话 ID 登记。
 - 团队模式下，业务确认由 PM 或 `grill` 在各自面板处理，秘书接收结构化 `hms ops` 请求。用户明确授权应急时，可用顶层 `hms spawn --direct --op "$op_id"` 或 `hms close --direct --op "$op_id"` 关联原单处理。
 - 显式面板收尾时，由业务负责人用 `hms ops close` 委托秘书关闭（消费时复核复用面板未开启新任务）。`grill` 访谈结束时保留原对话，供用户继续写规格、拆票或明确收尾。借用面板保留，明确移交管理时用 `--takeover`。
 
