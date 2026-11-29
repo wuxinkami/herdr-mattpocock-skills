@@ -10,7 +10,7 @@ export function projectRoot({ project } = {}) {
 
 export const projectConfigPath = project => path.join(project, '.agents', 'herdr', 'routing.json');
 export const isSet = v => typeof v === 'string' && v.trim() !== '' && !['default', 'inherit', 'current'].includes(v);
-export const isRolePlaceholder = role => role?.tool === '' && role.model === '' && !role.inherit && role.enabled === undefined;
+export const isRolePlaceholder = role => role?.tool === '' && role.model === '' && !role.inherit && role.candidates === undefined && role.enabled === undefined;
 const formerGrillRoles = ['wayfinder', 'griller', 'spec-writer'];
 const retiredRoles = new Set([...formerGrillRoles, 'worker']);
 export const currentRole = name => formerGrillRoles.includes(name) ? 'grill' : name;
@@ -23,6 +23,33 @@ export function roleSkills(value) {
   return [...new Set(skills)];
 }
 
+export function normalizeGrillCandidates(value, tools = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) {
+    throw new Error('grill.candidates 需要至少一套带名称的 CLI、模型和思考等级配置');
+  }
+  return Object.fromEntries(Object.entries(value).map(([id, route]) => {
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id)) throw new Error(`无效的 grill 候选名称 ${id}`);
+    const requested = typeof route?.tool === 'string' ? route.tool.trim() : '';
+    const model = typeof route?.model === 'string' ? route.model.trim() : '';
+    const effort = typeof route?.effort === 'string' ? route.effort.trim() || 'high' : 'high';
+    if (!requested || ['inherit', 'current'].includes(requested) || !model || ['inherit', 'current'].includes(model)) {
+      throw new Error(`请填写 grill/${id} 的 CLI 和具体模型，或明确选择模型 default`);
+    }
+    if (['inherit', 'current'].includes(effort)) throw new Error(`请填写 grill/${id} 的思考等级，或选 default`);
+    return [id, { tool: toolId(tools, requested) ?? requested, model, effort }];
+  }));
+}
+
+export function grillCandidateSelection(candidates, selected) {
+  const names = Object.keys(candidates);
+  if (selected === undefined) return names.length === 1 ? names : [];
+  if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
+      selected.some(id => !Object.hasOwn(candidates, id))) {
+    throw new Error(`grill.selected 请选择互不重复的候选名称，可选 ${names.join('、')}，第一项为主审`);
+  }
+  return selected;
+}
+
 export function readRouting(file) {
   let config;
   try { config = JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -33,8 +60,13 @@ export function readRouting(file) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${file} 需要 JSON 对象`);
   const bindings = Object.entries(config.roles ?? {}).filter(([name, role]) =>
     name !== 'secretary' && role?.enabled !== false && !isRolePlaceholder(role));
-  const filled = bindings.length > 0 && bindings.every(([, role]) =>
-    role && (role.inherit || (role.tool && typeof role.model === 'string' && role.model.trim())));
+  const filled = bindings.length > 0 && bindings.every(([name, role]) => {
+    if (currentRole(name) === 'grill' && role?.candidates !== undefined) {
+      try { normalizeGrillCandidates(role.candidates, config.tools); return true; }
+      catch { return false; }
+    }
+    return role && (role.inherit || (role.tool && typeof role.model === 'string' && role.model.trim()));
+  });
   return { file, config, active: config.active === true && Boolean(config.tools && filled) };
 }
 
@@ -47,7 +79,7 @@ export function configuredRoles(config, { includePlaceholders = false } = {}) {
     const binding = candidates.find(role => !isRolePlaceholder(role)) ?? candidates[0];
     roles.grill = { ...binding, ...(roles.grill?.skills !== undefined && { skills: roles.grill.skills }) };
   }
-  for (const role of Object.values(roles)) {
+  for (const [name, role] of Object.entries(roles)) {
     // 旧身份合并后，原本继承不同型号的其他成员仍使用原来的启动配置。
     const visited = new Set();
     while (retiredRoles.has(role.inherit) && roles[role.inherit]) {
@@ -61,6 +93,10 @@ export function configuredRoles(config, { includePlaceholders = false } = {}) {
     if (role.inherit) role.inherit = currentRole(role.inherit);
     if (role.skills !== undefined) role.skills = roleSkills(role.skills);
     if (config.tools?.codex && toolId(config.tools, role.tool) === 'codex') role.tool = 'codex';
+    if (name === 'grill' && role.candidates !== undefined) {
+      role.candidates = normalizeGrillCandidates(role.candidates, config.tools);
+      if (role.selected !== undefined) role.selected = grillCandidateSelection(role.candidates, role.selected);
+    }
   }
   for (const name of retiredRoles) delete roles[name];
   return roles;

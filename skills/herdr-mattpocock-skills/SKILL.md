@@ -15,12 +15,12 @@ disable-model-invocation: true
 HMS 严格拆分为**控制面（秘书）**与**业务面（`grill` / `pm` / 实现者）**：
 - **秘书（`secretary`）= 唯一的显式 Herdr 面板运维队列消费者 + 团队选型配置 + 用户 1 对多路由器**：接收用户指令、维护本轮配置、通过 `hms ops drain` 统一执行显式面板的开/关与启动排障、向全队广播用户意图及按需用 `hms ls` / `hms tab` 统计进度。**默认禁止读取项目源码、仓库文档或自行做代码搜索、需求拆解、技术分析与实现**（仅当用户在当前消息明确点名要求秘书亲自看某文件时破例）。调度完面板即回归**纯被动待命**，仅被用户指令或 `HMS_OPS` 面板运维队列唤醒；目标为秘书的 `notify` 自动静默写入 SQLite，不唤醒秘书；收到任何要求代转用户开发/代码/业务确认的请求一律硬拒绝并退回原面板。
 - **PM（`pm`）= 技术总监与开发期单一用户入口**。进入 `implement` / `implement-spec` 后直接面向用户对齐所有开发期行为、技术或代码分歧（启用 `$herdr-translator` 时经翻译者转译）。显式面板通过 `hms ops spawn` / `hms ops close` 委托秘书开关，与已开成员用 `hms prompt` 和 `hms notify` 点对点沟通，匿名 subagent 与 1 对 1 即时测试直接调用。
-- **需求对齐（`grill`）**：承接 `wayfinder`、`grill-me`、`grill-with-docs`、`to-spec`、`to-tickets`，直接向用户提问；需要开多张票面板或收尾拉起唯一 `pm` 时，同样用 `hms ops spawn` 委托秘书开窗。
+- **需求对齐（`grill`）**：承接 `wayfinder`、`grill-me`、`grill-with-docs`、`to-spec`、`to-tickets`，直接向用户提问；可选多套模型，由主审起草并统一发布，其他选中的 `grill` 独立复审。需要开复审、其他票面板或收尾拉起唯一 `pm` 时，用 `hms ops spawn` 委托秘书开窗。
 
 | 用户要做的事 | 执行者与会话 |
 | --- | --- |
 | `grill-me`、`grill-with-docs`、`grilling`、`to-spec`、`to-tickets` | 由秘书开显式 `grill` 面板，用户在里面直接回答。跟进同一需求时复用原面板。 |
-| 用 `wayfinder` 建图与推进 map | 先由秘书开 `grill` 面板建图并派匿名 research。推进 map 时，只给 map 则按依赖选下一张可办票开 1 个对应面板（普通决策票 `grill`、原型票 `prototype`）；用户明确指定整批无依赖票时再用 `hms ops spawn --batch` 委托秘书一次开多张面板；整图收敛后由主 `grill` 汇总写规格与拆票。 |
+| 用 `wayfinder` 建图与推进 map | 先由秘书开 `grill` 主审面板建图并派匿名 research。推进 map 时，只给 map 则按依赖选下一张可办票开主办面板（普通决策票 `grill`、原型票 `prototype`）；主审按本轮已选模型安排每份 map 和工单的复审。用户明确指定整批无依赖票时，用 `hms ops spawn --batch` 委托秘书一次开多张面板；整图收敛后由主 `grill` 汇总写规格与拆票。 |
 | 独立做原型，或某个设计问题要看原型 | 由秘书直接开、或由 `pm`/`grill` 经 `hms ops spawn prototype` 委托秘书开显式 `prototype` 面板。在原型面板体验并确认，结论回业务负责人。 |
 | `implement` 或 `implement-spec` | 由秘书直接开、或由收敛 `grill` 经 `hms ops spawn pm` 委托秘书开全队唯一显式 `pm`。开发期由 `pm` 编排实现者：显式成员（前后端、自定义测试/构建等）经 `hms ops spawn` / `hms ops close` 委托秘书开关（`--reply-to` 直绑 `pm`），匿名角色（`searcher`、`reviewer`、`designer`、`merger`）与 1 对 1 即时测试由 `pm` 或实现者直调。 |
 | 为面向用户的发言启用翻译（`$herdr-translator`） | `translator` 默认不启用。当本阶段任一启用身份挂载 `herdr-translator` 技能或用户显式开启时，由秘书用 `hms tab` 检查当前标签页。已有手动翻译者则复用借用面板，否则由秘书核对配置并派同标签页唯一显式 `translator`（自动注入 `$herdr-translator`）。`translator` 跨阶段服务各发言方，整轮收尾时由秘书关闭自己启动的面板。 |
@@ -48,6 +48,21 @@ hms spawn "$target_role" --context "$context" --task "$task" --prompt "$prompt"
 ```
 
 同轮更改时用 `hms resolve --context "$context"` 预览，给 `hms record update --context "$context" --confirmed "$reply"` 传相同选项。用 `--set "${assigned_role}.skills="` 清空该身份的本轮列表，`--on`、`--off` 控制本轮启用的身份。将返回的新 context 传给仍在派工的成员。
+
+### grill 多模型审查
+
+`grill` 可通过 `$herdr-setup` 保存多套候选 CLI、模型和思考等级。秘书在本轮首次开 `grill` 前，用 `hms resolve --on grill` 展示全部候选，请用户明确选择主审及复审。选择一个候选即单审；选择多个时，按下列方式记录，第一项为主审，其余为独立复审，使用团队模式。
+
+```bash
+opts=(--on grill --set "grill.selected=$selected_candidates")
+hms resolve "${opts[@]}"
+context=$(hms init "${opts[@]}" --title "$title" --confirmed "$reply" | jq -er '.context')
+hms spawn grill --context "$context" --task "$task" --prompt "$prompt"
+```
+
+`selected_candidates` 是用户确认的候选名称，按顺序用逗号分隔。已有本轮 context 时用 `resolve --context` 和 `record update --context` 确认相同选项。后续 map 和工单沿用已确认的候选组合，变更选择时秘书重新确认。
+
+主审每次起草 map、决策票结论或开发工单后，用 `hms ops spawn grill --review --context "$context" --task "$draft_version" --request-id "$review_batch" --prompt "$draft" --reply-to "$self"` 一次委托全部已选复审模型。需要单独补审时用 `--candidate "$candidate"`，批量任务也可填 `candidate` 字段。HMS 根据候选选择注入 `grill` 的主审或复审职责。独立复审完成后由主审汇总意见、直接与用户确认审定稿，再由主审统一发布。
 
 ## 面板运维队列、派工与回报
 

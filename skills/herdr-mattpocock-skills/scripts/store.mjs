@@ -429,8 +429,10 @@ export function allRounds(project) {
 export function tabIdentities(project, { round } = {}) {
   if (!fs.existsSync(stateFile(project))) return { runs: [], members: [], secretaries: [] };
   const runsQuery = round
-    ? sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel FROM runs WHERE round_id = ${round} ORDER BY seq DESC`
-    : sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel FROM runs ORDER BY seq DESC`;
+    ? sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel,
+        json_extract(config, '$.candidate') AS candidate, json_extract(config, '$.review') AS review FROM runs WHERE round_id = ${round} ORDER BY seq DESC`
+    : sql`SELECT id AS run, round_id AS round, task, role, tool, actual_tool AS actualTool, session_id AS sessionId, panel,
+        json_extract(config, '$.candidate') AS candidate, json_extract(config, '$.review') AS review FROM runs ORDER BY seq DESC`;
   const membersQuery = round
     ? sql`SELECT round_id AS round, session_id AS sessionId, tool, role, identity FROM members WHERE round_id = ${round} ORDER BY seq DESC`
     : sql`SELECT round_id AS round, session_id AS sessionId, tool, role, identity FROM members ORDER BY seq DESC`;

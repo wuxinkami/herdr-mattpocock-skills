@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { commandProblems, configuredRoles, configuredTools, currentRole, isRolePlaceholder, projectRoot, projectConfigPath, readRouting, roleSkills, toolId } from '../../herdr-mattpocock-skills/scripts/routing.mjs';
+import { commandProblems, configuredRoles, configuredTools, currentRole, isRolePlaceholder, normalizeGrillCandidates, projectRoot, projectConfigPath, readRouting, roleSkills, toolId } from '../../herdr-mattpocock-skills/scripts/routing.mjs';
 
 const template = JSON.parse(fs.readFileSync(new URL('../templates/routing.json', import.meta.url), 'utf8'));
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -13,6 +13,12 @@ function adapter(catalog, id) {
   return command;
 }
 
+function roleRoutes(name, role) {
+  return name === 'grill' && role.candidates
+    ? Object.entries(role.candidates).map(([id, route]) => [`${name}/${id}`, { ...role, ...route, carrier: 'herdr' }])
+    : [[name, role]];
+}
+
 function form(config = {}, selected = []) {
   const previous = configuredRoles(config, { includePlaceholders: true });
   const names = new Set(selected.length ? selected.map(currentRole) : [...Object.keys(template.roles), ...Object.keys(previous)]);
@@ -20,10 +26,12 @@ function form(config = {}, selected = []) {
   for (const name of names) {
     if (name === 'secretary' && !selected.length && !Object.hasOwn(previous, name)) continue;
     const role = previous[name] ?? (name === 'secretary' ? template.roles.secretary : {});
-    const label = role.enabled === false ? `${name}（停用）` : name;
-    const inherited = role.inherit ? `同 ${role.inherit}` : '';
-    const effort = isRolePlaceholder(role) ? '' : role.effort || inherited;
-    rows.push(`| ${cell(label)} | ${cell(role.tool || inherited)} | ${cell(role.model || inherited)} | ${cell(effort)} | ${cell(role.skills?.join(', '))} |`);
+    for (const [id, route] of roleRoutes(name, role)) {
+      const label = role.enabled === false ? `${id}（停用）` : id;
+      const inherited = route.inherit ? `同 ${route.inherit}` : '';
+      const effort = isRolePlaceholder(route) ? '' : route.effort || inherited;
+      rows.push(`| ${cell(label)} | ${cell(route.tool || inherited)} | ${cell(route.model || inherited)} | ${cell(effort)} | ${cell(role.skills?.join(', '))} |`);
+    }
   }
   return rows.join('\n');
 }
@@ -89,6 +97,19 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
       roles[name] = { ...old, ...skills };
       continue;
     }
+    if (choice.candidates !== undefined && name !== 'grill') throw new Error('candidates 用于 grill 的候选选型');
+    if (name === 'grill' && choice.candidates != null) {
+      if (['tool', 'model', 'effort', 'inherit'].some(field => choice[field] !== undefined)) {
+        throw new Error('请将 grill 的 CLI、模型和思考等级填在各个 candidates 候选中');
+      }
+      const role = { ...old, ...skills, carrier: 'herdr', candidates: normalizeGrillCandidates(choice.candidates, catalog) };
+      for (const field of ['tool', 'model', 'effort', 'inherit', 'enabled', 'selected']) delete role[field];
+      roles[name] = role;
+      continue;
+    }
+    if (name === 'grill' && old.candidates && choice.candidates !== null) {
+      throw new Error('请通过 grill.candidates 更新完整候选表；恢复单一选型时传 candidates: null 和对应 CLI、模型');
+    }
     const requested = String(choice.tool ?? old.tool ?? '').trim();
     const tool = toolId(catalog, requested);
     if (!tool) throw new Error(`${name} 的 CLI「${requested}」没有适配。运行 tools 查看名称，或在输入的 tools 中提供适配。`);
@@ -104,11 +125,16 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     const role = { carrier: 'auto', ...template.roles[name], ...old, ...skills, ...(carrier && { carrier }), tool, model, effort };
     delete role.inherit;
     delete role.enabled;
+    if (name === 'grill') {
+      delete role.candidates;
+      delete role.selected;
+    }
     roles[name] = role;
   }
   const tools = mergeOptions(saved.tools, answers.tools);
   const bindings = configuredRoles({ tools, roles });
-  for (const id of new Set([...Object.keys(answers.tools ?? {}), ...Object.values(bindings).map(role => toolId(catalog, role.tool))])) {
+  const routes = Object.entries(bindings).flatMap(([name, role]) => roleRoutes(name, role));
+  for (const id of new Set([...Object.keys(answers.tools ?? {}), ...routes.map(([, route]) => toolId(catalog, route.tool))])) {
     if (id && !Object.hasOwn(saved.tools ?? {}, id)) tools[id] = adapter(catalog, id);
   }
 
@@ -120,7 +146,7 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     if (!Object.values(answers.roles).some(role => role?.skills !== undefined)) throw new Error('请至少填写一行项目使用的 CLI 和模型');
     config.active = false;
   }
-  for (const [name, role] of enabled) {
+  for (const [name, role] of enabled.flatMap(([name, role]) => roleRoutes(name, role))) {
     if (role.inherit) {
       if (!Object.hasOwn(bindings, role.inherit)) throw new Error(`${name} 缺少继承的身份 ${role.inherit}`);
       continue;
