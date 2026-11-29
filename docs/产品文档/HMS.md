@@ -12,7 +12,7 @@ HMS、`herdr-setup` 和 `herdr-translator` 在仓库的 `skills/` 下平级，�
 
 HMS 日常读取项目激活配置。临时换 CLI 时沿用项目为该 CLI 填过的唯一型号。有多个或没有具体型号时问一次，用户可明确选 `default`。团队中途新增身份或更换配置时只补确认变化项，用户亲自点名即为确认。工具各入口的选型方式归 [setup 参数参考](../../skills/herdr-setup/references/cli-options.md)。
 
-需求对齐身份 `grill` 可以在 `roles.grill.candidates` 保存多套具名的 CLI、模型和思考等级。秘书在本轮首次开启 `grill` 前展示候选，让用户选择主审和启用的复审模型。`--set grill.selected=候选一,候选二` 将选择写入本轮确认配置，第一项为主审。只选一项时采用单审流程，选择多项时使用团队模式。后续稿件沿用本轮选择，调整候选时由秘书重新确认。
+需求对齐身份 `grill` 可以在 `roles.grill.candidates` 保存多套具名的 CLI、模型和思考等级。秘书在同一张开工身份表确认本轮启用的候选和负责对接用户的主审。用户可以用 `grill.selected=codex,agy,claude` 启用三位候选，再用 `grill.contact=agy` 指定对接人。临时新增或调整选型用 `grill.candidates`，按候选名称更新本轮配置。只选一项时采用单审流程，选择多项时使用团队模式。后续稿件沿用本轮选择，调整时由秘书重新确认。
 
 ## 身份与委托
 

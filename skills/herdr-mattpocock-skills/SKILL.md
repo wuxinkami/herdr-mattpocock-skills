@@ -51,16 +51,21 @@ hms spawn "$target_role" --context "$context" --task "$task" --prompt "$prompt"
 
 ### grill 多模型审查
 
-`grill` 可通过 `$herdr-setup` 保存多套候选 CLI、模型和思考等级。秘书在本轮首次开 `grill` 前，用 `hms resolve --on grill` 展示全部候选，请用户明确选择主审及复审。选择一个候选即单审；选择多个时，按下列方式记录，第一项为主审，其余为独立复审，使用团队模式。
+秘书在首次开窗前，用 `hms resolve --on grill` 把 `grill` 的候选名称、CLI、模型和思考等级列在开工身份表里。让用户在同一次确认中指定本轮参与的候选、其中谁负责对接用户，以及要新增或修改的选型。例如用户说「开 codex、agy、claude，agy 对接」，就把 `grill.selected` 填为 `codex,agy,claude`，把 `grill.contact` 填为 `agy`。对接人担任主审，其他已选候选各自复审。单选时由该候选对接，多选时使用团队模式。
+
+新增或调整的候选用 `grill.candidates` 传 JSON 对象。每个键是候选名称，每行填写 `tool`、`model` 和 `effort`，同名行会更新。原来只有一套未命名的 `grill` 选型时，为本轮要用的每套选型填写名称和配置。用户要求保存为项目默认时用 `$herdr-setup`。
 
 ```bash
-opts=(--on grill --set "grill.selected=$selected_candidates")
+opts=(--on grill --set "grill.selected=$selected_candidates" --set "grill.contact=$contact_candidate")
+if [[ -n "${grill_candidates_json:-}" ]]; then
+  opts+=(--set "grill.candidates=$grill_candidates_json")
+fi
 hms resolve "${opts[@]}"
 context=$(hms init "${opts[@]}" --title "$title" --confirmed "$reply" | jq -er '.context')
 hms spawn grill --context "$context" --task "$task" --prompt "$prompt"
 ```
 
-`selected_candidates` 是用户确认的候选名称，按顺序用逗号分隔。已有本轮 context 时用 `resolve --context` 和 `record update --context` 确认相同选项。后续 map 和工单沿用已确认的候选组合，变更选择时秘书重新确认。
+已有本轮 context 时，把相同选项用于 `resolve --context` 和 `record update --context`，从简单模式切到多模型时加 `--mode complex`。后续 map 和工单沿用本轮已确认的选型，变更时秘书重新确认并发出新的 context。
 
 主审每次起草 map、决策票结论或开发工单后，用 `hms ops spawn grill --review --context "$context" --task "$draft_version" --request-id "$review_batch" --prompt "$draft" --reply-to "$self"` 一次委托全部已选复审模型。需要单独补审时用 `--candidate "$candidate"`，批量任务也可填 `candidate` 字段。HMS 根据候选选择注入 `grill` 的主审或复审职责。独立复审完成后由主审汇总意见、直接与用户确认审定稿，再由主审统一发布。
 

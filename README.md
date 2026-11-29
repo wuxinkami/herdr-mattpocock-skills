@@ -19,7 +19,7 @@ npx herdr-mattpocock-skills install --agent codex --global
 
 Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次。用户明确启用 `$herdr-mattpocock-skills` 后，主会话始终担任秘书，只做路由与调度、默认不读取项目代码。需求访谈、写规格和拆票由同一显式 `grill` 面板承接。原型有独立的 `prototype` 面板。秘书收到开发票后请用户选择实施方式，再交 PM 调度。
 
-`grill` 支持通过 `$herdr-setup` 配置多套 CLI 和模型，开工前由秘书确认本轮主审及复审。多模型审查时，主审对每份 map 和工单起草，选中的复审模型独立审查，主审汇总意见并与用户确认后统一发布。
+秘书在开工表确认 `grill` 本轮启用的候选、CLI、模型、思考等级和对接人。对接人起草 map 和工单，其他选中的 `grill` 成员独立审查同一稿件，由对接人汇总意见、与用户确认并统一发布。用 `$herdr-setup` 保存项目默认候选。
 
 `$herdr-translator` 可独立使用，也可挂到 HMS 身份（如 `pm`、`grill`）上联动开启同标签页唯一的 `translator` 面板。翻译者给每条译文标明编号和来源。用户可输入 `#3 选方案 A`，由翻译者把这条译文的回复回传原面板。`hms tab` 可查看当前标签页的存活面板、身份和译文状态。
 

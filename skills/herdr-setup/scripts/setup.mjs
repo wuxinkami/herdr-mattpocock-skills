@@ -15,22 +15,22 @@ function adapter(catalog, id) {
 
 function roleRoutes(name, role) {
   return name === 'grill' && role.candidates
-    ? Object.entries(role.candidates).map(([id, route]) => [`${name}/${id}`, { ...role, ...route, carrier: 'herdr' }])
-    : [[name, role]];
+    ? Object.entries(role.candidates).map(([candidate, route]) => ({ name, candidate, route: { ...role, ...route, carrier: 'herdr' } }))
+    : [{ name, route: role }];
 }
 
 function form(config = {}, selected = []) {
   const previous = configuredRoles(config, { includePlaceholders: true });
   const names = new Set(selected.length ? selected.map(currentRole) : [...Object.keys(template.roles), ...Object.keys(previous)]);
-  const rows = ['| 身份 | 项目 CLI | 模型 | 默认思考等级 | 项目默认技能 |', '| --- | --- | --- | --- | --- |'];
+  const rows = ['| 身份 | 候选 | 项目 CLI | 模型 | 默认思考等级 | 项目默认技能 |', '| --- | --- | --- | --- | --- | --- |'];
   for (const name of names) {
     if (name === 'secretary' && !selected.length && !Object.hasOwn(previous, name)) continue;
     const role = previous[name] ?? (name === 'secretary' ? template.roles.secretary : {});
-    for (const [id, route] of roleRoutes(name, role)) {
-      const label = role.enabled === false ? `${id}（停用）` : id;
+    for (const { candidate, route } of roleRoutes(name, role)) {
+      const label = role.enabled === false ? `${name}（停用）` : name;
       const inherited = route.inherit ? `同 ${route.inherit}` : '';
       const effort = isRolePlaceholder(route) ? '' : route.effort || inherited;
-      rows.push(`| ${cell(label)} | ${cell(route.tool || inherited)} | ${cell(route.model || inherited)} | ${cell(effort)} | ${cell(role.skills?.join(', '))} |`);
+      rows.push(`| ${cell(label)} | ${candidate ?? '—'} | ${cell(route.tool || inherited)} | ${cell(route.model || inherited)} | ${cell(effort)} | ${cell(role.skills?.join(', '))} |`);
     }
   }
   return rows.join('\n');
@@ -103,7 +103,7 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
         throw new Error('请将 grill 的 CLI、模型和思考等级填在各个 candidates 候选中');
       }
       const role = { ...old, ...skills, carrier: 'herdr', candidates: normalizeGrillCandidates(choice.candidates, catalog) };
-      for (const field of ['tool', 'model', 'effort', 'inherit', 'enabled', 'selected']) delete role[field];
+      for (const field of ['tool', 'model', 'effort', 'inherit', 'enabled', 'selected', 'contact']) delete role[field];
       roles[name] = role;
       continue;
     }
@@ -128,13 +128,14 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     if (name === 'grill') {
       delete role.candidates;
       delete role.selected;
+      delete role.contact;
     }
     roles[name] = role;
   }
   const tools = mergeOptions(saved.tools, answers.tools);
   const bindings = configuredRoles({ tools, roles });
   const routes = Object.entries(bindings).flatMap(([name, role]) => roleRoutes(name, role));
-  for (const id of new Set([...Object.keys(answers.tools ?? {}), ...routes.map(([, route]) => toolId(catalog, route.tool))])) {
+  for (const id of new Set([...Object.keys(answers.tools ?? {}), ...routes.map(({ route }) => toolId(catalog, route.tool))])) {
     if (id && !Object.hasOwn(saved.tools ?? {}, id)) tools[id] = adapter(catalog, id);
   }
 
@@ -146,17 +147,18 @@ function activate(saved = { schemaVersion: template.schemaVersion }, answers) {
     if (!Object.values(answers.roles).some(role => role?.skills !== undefined)) throw new Error('请至少填写一行项目使用的 CLI 和模型');
     config.active = false;
   }
-  for (const [name, role] of enabled.flatMap(([name, role]) => roleRoutes(name, role))) {
+  for (const { name, candidate, route: role } of enabled.flatMap(([name, role]) => roleRoutes(name, role))) {
+    const label = candidate ? `${name}/${candidate}` : name;
     if (role.inherit) {
-      if (!Object.hasOwn(bindings, role.inherit)) throw new Error(`${name} 缺少继承的身份 ${role.inherit}`);
+      if (!Object.hasOwn(bindings, role.inherit)) throw new Error(`${label} 缺少继承的身份 ${role.inherit}`);
       continue;
     }
     const tool = toolId(commands, role.tool);
-    if (!tool) throw new Error(`${name} 缺少 CLI 适配 ${role.tool}`);
-    if (typeof role.model !== 'string' || !role.model.trim()) throw new Error(`请填写 ${name} 使用的模型，或明确选 default`);
+    if (!tool) throw new Error(`${label} 缺少 CLI 适配 ${role.tool}`);
+    if (typeof role.model !== 'string' || !role.model.trim()) throw new Error(`请填写 ${label} 使用的模型，或明确选 default`);
     if (role.carrier === 'native' || role.carrier === 'current') continue;
     const problems = commandProblems(commands[tool], role.carrier === 'herdr' ? 'interactive' : 'headless', role);
-    if (problems.length) throw new Error(`${name} (${tool})：${problems.join('，')}`);
+    if (problems.length) throw new Error(`${label} (${tool})：${problems.join('，')}`);
   }
   return config;
 }

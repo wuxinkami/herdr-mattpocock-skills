@@ -45,7 +45,7 @@ export function grillCandidateSelection(candidates, selected) {
   if (selected === undefined) return names.length === 1 ? names : [];
   if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
       selected.some(id => !Object.hasOwn(candidates, id))) {
-    throw new Error(`grill.selected 请选择互不重复的候选名称，可选 ${names.join('、')}，第一项为主审`);
+    throw new Error(`grill.selected 请选择互不重复的候选名称。可选 ${names.join('、')}`);
   }
   return selected;
 }

@@ -24,6 +24,6 @@ description: 为 HMS 项目配置身份的 CLI、模型、思考等级和默认�
 }
 ```
 
-候选表整体保存。本轮选哪些候选、谁担任主审，交由秘书开工时确认。恢复单套项目选型时，在 `roles.grill` 填 `candidates: null` 和 `tool`、`model`、`effort`。
+候选表整体保存。秘书在同一张[开工身份表](../herdr-mattpocock-skills/SKILL.md#grill-多模型审查)确认临时选型、参与名单和对接人。恢复单套项目选型时，在 `roles.grill` 填 `candidates: null` 和 `tool`、`model`、`effort`。
 
 `apply` 将答复合并到项目 `.agents/herdr/routing.json`。重复提交相同的设置会复用已保存的配置。用 `--project DIR` 指定项目，保存后继续原 HMS 任务。
