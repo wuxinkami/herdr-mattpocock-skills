@@ -282,11 +282,13 @@ test('从路由模板启用一个身份时，其余空行可保留待填', t => 
   assert.equal(Object.hasOwn(f.ref(context).roleConfig, 'prototype'), false);
 });
 
-test('grill 可保存多个候选，旧轮次未指定对接人时沿用原主审', t => {
+test('grill 默认由用户选一位，多人访谈和旧的无主名单都需点名主 grill', t => {
   const f = fixture(t);
   const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
   config.roles = { secretary: config.roles.secretary, grill: { ...config.roles.frontend, skills: ['fixture-review'] } };
   fs.writeFileSync(f.config, JSON.stringify(config));
+  const unconfirmed = f.init(['--mode', 'simple', '--on', 'grill']);
+  assert.match(f.run(['spawn', 'grill', '--context', unconfirmed.context, '--task', 'q1', '--prompt', '访谈'], 1).stderr, /用户选择 grill/);
   const legacy = f.init(['--on', 'grill', '--confirmed', '单模型']);
   const candidates = {
     codex: { tool: 'mock', model: 'model-one', effort: 'max' },
@@ -311,13 +313,26 @@ test('grill 可保存多个候选，旧轮次未指定对接人时沿用原主�
 
   const preview = spawnSync(process.execPath, f.command(['resolve', '--on', 'grill']), { cwd: f.project, env: f.env, encoding: 'utf8' });
   assert.equal(preview.status, 2);
-  assert.match(preview.stdout, /\| grill \| other \|.*待选择/);
+  assert.match(preview.stdout, /\| grill \| other \|.*默认一位，待用户选择/);
   assert.match(preview.stderr, /grill.selected/);
   assert.match(f.run(['init', '--on', 'grill', '--confirmed', '未指定候选'], 1).stderr, /grill.selected/);
   const selection = 'grill.selected=claude,codex';
-  const team = f.init(['--on', 'grill', '--set', selection, '--confirmed', 'Claude 主审，Codex 复审']);
+  const incomplete = f.run(['resolve', '--on', 'grill', '--set', selection, '--json'], 2);
+  assert.equal(incomplete.roles.grill.contact, undefined);
+  assert.equal(incomplete.roles.grill.tool, undefined);
+  assert.match(f.run(['init', '--on', 'grill', '--set', selection, '--confirmed', '启用两位'], 1).stderr, /grill.contact.*主 grill/);
+  const lead = 'grill.contact=claude';
+  assert.match(f.run(['init', '--mode', 'simple', '--on', 'grill', '--set', selection, '--set', lead, '--confirmed', '启用两位'], 1).stderr, /--mode complex/);
+  const team = f.init(['--on', 'grill', '--set', selection, '--set', lead, '--confirmed', 'Claude 负责提问']);
   assert.deepEqual(f.ref(team.context).roleConfig.grill.selected, ['claude', 'codex']);
-  assert.equal(f.ref(team.context).roleConfig.grill.contact, undefined);
+  assert.equal(f.ref(team.context).roleConfig.grill.contact, 'claude');
+  const old = f.ref(team.context);
+  delete old.roleConfig.grill.contact;
+  const oldContext = Buffer.from(JSON.stringify(old)).toString('base64url');
+  assert.match(f.run(['spawn', 'grill', '--context', oldContext, '--task', 'q1', '--prompt', '调研'], 1).stderr, /grill.contact/);
+  assert.match(f.run(['argv', 'grill', '--candidate', 'codex', '--context', oldContext], 1).stderr, /grill.contact/);
+  const repaired = f.run(['record', 'update', '--context', oldContext, '--set', lead, '--confirmed', 'Claude 负责提问']);
+  assert.equal(f.ref(repaired.context).roleConfig.grill.contact, 'claude');
   const primary = f.run(['argv', 'grill', '--context', team.context]);
   const review = f.run(['argv', 'grill', '--context', team.context, '--candidate', 'codex']);
   assert.deepEqual([primary.candidate, primary.review, primary.tool, primary.model], ['claude', false, 'claude-code', 'model-two']);
@@ -325,9 +340,10 @@ test('grill 可保存多个候选，旧轮次未指定对接人时沿用原主�
   assert.match(f.run(['argv', 'grill', '--context', team.context, '--candidate', 'other'], 1).stderr, /未在本轮启用/);
   assert.match(f.run(['resolve', '--on', 'grill', '--set', 'grill.selected=claude,claude'], 1).stderr, /互不重复/);
   assert.match(f.run(['record', 'update', '--context', team.context, '--set', 'grill.selected=other'], 1).stderr, /缺少 --confirmed/);
-  const single = f.run(['record', 'update', '--context', team.context, '--set', 'grill.selected=other', '--confirmed', '单审']);
-  assert.equal(f.run(['argv', 'grill', '--context', single.context]).review, false);
-  const upgraded = f.run(['record', 'update', '--context', legacy.context, '--on', 'grill', '--set', selection, '--confirmed', '改为双审']);
+  const single = f.run(['record', 'update', '--context', team.context, '--set', 'grill.selected=other', '--confirmed', '只选 other']);
+  const solo = f.run(['argv', 'grill', '--context', single.context]);
+  assert.deepEqual([solo.candidate, solo.review], ['other', false]);
+  const upgraded = f.run(['record', 'update', '--context', legacy.context, '--on', 'grill', '--set', selection, '--set', lead, '--confirmed', '改为两位']);
   assert.deepEqual(f.ref(upgraded.context).roleConfig.grill.selected, ['claude', 'codex']);
   assert.equal(f.ref(legacy.context).roleConfig.grill.model, config.roles.grill.model);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.config, 'utf8')), saved);
@@ -344,10 +360,10 @@ test('单套 grill 可在本轮新增候选并单独变更对接人和模型', t
     '--set', `grill.candidates=${JSON.stringify(candidates, null, 2)}`];
   const preview = spawnSync(process.execPath, f.command(['resolve', ...routeFlags]), { cwd: f.project, env: f.env, encoding: 'utf8' });
   assert.equal(preview.status, 0, preview.stderr);
-  assert.match(preview.stdout, /\| grill \| agy \|.*gemini \| neon \| xhigh \|.*对接用户（主审）/);
-  assert.match(preview.stdout, /\| grill \| codex \|.*original \| max \|.*复审/);
+  assert.match(preview.stdout, /\| grill \| agy \|.*gemini \| neon \| xhigh \|.*主 grill（对接用户）/);
+  assert.match(preview.stdout, /\| grill \| codex \|.*original \| max \|.*从 grill（回报 agy）/);
   assert.match(f.run(['init', ...routeFlags, '--set', 'grill.contact=unused', '--confirmed', '不在名单'], 1).stderr, /grill.contact.*本轮启用/);
-  const { context } = f.init([...routeFlags, '--confirmed', 'agy 对接，codex 复审']);
+  const { context } = f.init([...routeFlags, '--confirmed', 'agy 对接，codex 参与调研']);
   assert.equal(f.ref(context).roleConfig.grill.contact, 'agy');
   assert.deepEqual(f.ref(context).roleConfig.grill.skills, ['fixture-review']);
 
@@ -916,8 +932,18 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
       const pane = findPane(a[2]);
       if (!pane) fail('pane_not_found', 'pane not found');
       const lines = Number(a[a.indexOf('--lines') + 1]);
-      console.log((pane.visible ?? '').split('\\n').slice(-lines).join('\\n'));
+      const visible = pane.visibleReads?.shift() ?? pane.visible;
+      if (pane.visibleReads) save();
+      console.log((visible ?? '').split('\\n').slice(-lines).join('\\n'));
       process.exit(0);
+    } else if (a[0] === 'pane' && a[1] === 'report-agent-session') {
+      const pane = findPane(a[2]);
+      if (!pane) fail('pane_not_found', 'pane not found');
+      const option = name => a.includes(name) ? a[a.indexOf(name) + 1] : undefined;
+      if (option('--source') === 'herdr:codex' && option('--agent') === pane.agent && !pane.ignoreReport) {
+        pane.agent_session = { source: 'herdr:codex', agent: 'codex', kind: 'id', value: option('--agent-session-id') };
+        save();
+      }
     } else if (a[0] === 'pane' && a[1] === 'split') {
       const parent = findPane(a[a.indexOf('--pane') + 1]);
       if (!parent) fail('pane_not_found', 'parent pane not found');
@@ -942,7 +968,8 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
       pane.agent_status = 'idle';
       const words = a[3].split(' ');
       const resumed = words[1] === 'resume' ? words.at(-1) : words[1] === '--resume' ? words[2] : null;
-      if (resumed || pane.agent !== 'agy') pane.agent_session = { value: resumed ?? ('session-' + sessionName + '-' + pane.pane_id) };
+      if (launch?.visible !== undefined) pane.visible = launch.visible;
+      else if (resumed || pane.agent !== 'agy') pane.agent_session = { value: resumed ?? ('session-' + sessionName + '-' + pane.pane_id) };
       pane.agent_model = { value: launch?.model ?? 'observed-model' };
       pane.agent_effort = { value: launch?.effort ?? 'high' };
       save();
@@ -1006,11 +1033,12 @@ function multiSessionFixture(t, { sessions, roles = {}, env: extraEnv = {} } = {
     delete baseEnv[key];
   }
   Object.assign(baseEnv, extraEnv);
-  const run = (args, { expected = 0, env: overrideEnv = {}, script = hms, input } = {}) => {
+  const run = (args, { expected = 0, env: overrideEnv = {}, script = hms, input, stderrMatches } = {}) => {
     const merged = { ...baseEnv, ...overrideEnv };
     for (const [k, v] of Object.entries(merged)) if (v === undefined) delete merged[k];
     const res = spawnSync(process.execPath, [script, ...args, '--project', project], { cwd: project, env: merged, encoding: 'utf8', input });
     assert.equal(res.status, expected, res.stderr || res.stdout);
+    if (stderrMatches) assert.match(res.stderr, stderrMatches);
     return expected === 0 || res.stdout ? JSON.parse(res.stdout) : res;
   };
   const calls = () => fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
@@ -1140,6 +1168,7 @@ test('普通 Wayfinder 票各开新 grill，原型独立，兼容旧票的路由
     assert.ok(table.includes(`| ${worker.sessionId} | ${executable} | ${model} | ${effort} | ${role}（${isPrototype ? '原型验证' : '需求对齐、规格与工单'}） | 显式 |`));
     const pane = f.state().sessions.main.panes.find(p => p.pane_id === worker.pane);
     assert.ok(pane.prompts[0].startsWith(role + ' · '));
+    assert.doesNotMatch(pane.prompts[0], /ops spawn grill --discuss|召集所有从 grill/);
     assert.ok(pane.prompts[0].includes(`--context ${team.context}`));
     assert.ok(pane.prompts[0].includes(`--role ${role} --status completed`));
   }
@@ -1158,7 +1187,7 @@ test('普通 Wayfinder 票各开新 grill，原型独立，兼容旧票的路由
   assert.deepEqual(fs.readdirSync(path.dirname(team.record)), [path.basename(team.record)]);
 });
 
-test('grill 按指定的 agy 对接，codex 和临时加入的 claude 以同一身份独立复审', t => {
+test('主 grill 与两位从 grill 连续讨论两轮，每次提问都要收齐各自的回报', t => {
   const candidates = {
     codex: { tool: 'codex', model: 'codex-model', effort: 'max' },
     agy: { tool: 'gemini', model: 'agy-model', effort: 'xhigh' },
@@ -1182,62 +1211,126 @@ test('grill 按指定的 agy 对接，codex 和临时加入的 claude 以同一�
     '--set', 'grill.contact=agy', '--set', `grill.candidates=${JSON.stringify({ claude })}`,
     '--confirmed', 'codex、agy、claude 都开，agy 对接'], { env: secEnv });
   const context = ['--context', team.context];
-  const before = f.run(['spawn', 'grill', ...context, '--candidate', 'codex', '--task', 'bad-review', '--prompt', '审查'], { env: secEnv, expected: 1 });
-  assert.match(before.stderr, /复审结果需回报本轮主审/);
-  const lead = f.run(['spawn', 'grill', ...context, '--task', 'map-1', '--prompt', '起草 map'], { env: secEnv });
+  const before = f.run(['spawn', 'grill', ...context, '--candidate', 'codex', '--task', 'q1', '--prompt', '调研'], { env: secEnv, expected: 1 });
+  assert.match(before.stderr, /回报必须发给本轮主 grill agy/);
+  const lead = f.run(['spawn', 'grill', ...context, '--task', 'interview', '--prompt', '需求访谈'], { env: secEnv });
   assert.deepEqual([lead.role, lead.candidate, lead.review, lead.tool, lead.model], ['grill', 'agy', false, 'gemini', 'agy-model']);
   const getPane = pane => f.state().sessions.main.panes.find(p => p.pane_id === pane);
   const primaryPrompt = getPane(lead.pane).prompts[0];
-  assert.match(primaryPrompt, /本轮已确认的复审选型：codex（codex \/ codex-model）、claude（claude-code \/ claude-model）/);
-  assert.match(primaryPrompt, /每次发布 Wayfinder map 或新工单/);
-  assert.match(primaryPrompt, /ops spawn grill --review .*--request-id/);
+  assert.match(primaryPrompt, /从 grill 有 codex（codex \/ codex-model \/ max）、claude（claude-code \/ claude-model \/ max）/);
+  assert.match(primaryPrompt, /从第一次提问起，每轮/);
+  assert.match(primaryPrompt, /ops spawn grill --discuss .*--reply-to hms:/);
+  assert.match(primaryPrompt, /ready 为 true 且讨论已确定要问的问题后，才向用户提问/);
   const paneEnv = pane => ({ HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: pane });
   const leadEnv = paneEnv(lead.pane);
   const selectCaller = pane => f.mutateState(s => { s.sessions.main.panes.forEach(p => { p.matchCaller = p.pane_id === pane; }); });
   selectCaller(lead.pane);
   assert.match(f.run(['ops', 'spawn', 'grill', ...context, '--candidate', 'spare', '--task', 'not-selected', '--prompt', '审查'], { env: leadEnv, expected: 1 }).stderr, /未在本轮启用/);
-  const draft = 'map v1\n票 A：定义用户可验收的行为\n票 B：依赖 A';
-  const queued = f.run(['ops', 'spawn', 'grill', '--review', ...context, '--reply-to', lead.address, '--request-id', 'map-v1-review', '--task', 'map-v1', '--prompt', draft], { env: leadEnv });
+  const replies = task => f.run(['grill', 'replies', ...context, '--task', task], { env: leadEnv });
+  const first = '用户要支持退款。请查已有退款规则，提出需要用户决定的问题。';
+  const discuss = ['ops', 'spawn', 'grill', '--discuss', ...context, '--task', 'q1', '--prompt', first];
+  assert.match(f.run([...discuss, '--reply-to', 'secretary'], { env: leadEnv, expected: 1 }).stderr, /回报必须发给本轮主 grill/);
+  const queued = f.run(discuss, { env: leadEnv });
   assert.equal(queued.count, 2);
-  assert.deepEqual(queued.ops.map(op => [op.role, op.candidate, op.review, op.model, op.task, op.requestId]), [
-    ['grill', 'codex', true, 'codex-model', 'map-v1/codex', 'map-v1-review:codex'],
-    ['grill', 'claude', true, 'claude-model', 'map-v1/claude', 'map-v1-review:claude'],
+  assert.deepEqual(queued.ops.map(op => [op.role, op.candidate, op.review, op.model, op.task]), [
+    ['grill', 'codex', true, 'codex-model', 'q1/codex'],
+    ['grill', 'claude', true, 'claude-model', 'q1/claude'],
   ]);
+  const retry = f.run(discuss, { env: leadEnv });
+  assert.deepEqual(retry.ops.map(op => op.op), queued.ops.map(op => op.op));
+  assert.ok(retry.ops.every(op => op.deduped));
+  assert.equal(replies('q1').ready, false);
   selectCaller(secretary.pane_id);
   const drained = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
   assert.deepEqual(drained.results.map(result => result.status), ['completed', 'completed']);
-  const reviewers = drained.results.map(({ result }) => result);
-  assert.equal(new Set([lead.pane, ...reviewers.map(r => r.pane)]).size, 3);
-  for (const [i, review] of reviewers.entries()) {
+  const members = drained.results.map(({ result }) => result);
+  assert.equal(new Set([lead.pane, ...members.map(r => r.pane)]).size, 3);
+  const replyAddress = prompt => /notify --to (hms:[A-Za-z0-9_-]+)/.exec(prompt)[1];
+  for (const [i, member] of members.entries()) {
     const { candidate, model, task } = queued.ops[i];
-    assert.deepEqual([review.role, review.candidate, review.review, review.model, review.replyTo], ['grill', candidate, true, model, lead.pane]);
-    const reviewPrompt = getPane(review.pane).prompts[0];
-    assert.match(reviewPrompt, /^grill · /);
-    assert.match(reviewPrompt, /使用只读操作/);
-    assert.doesNotMatch(reviewPrompt, /每次发布 Wayfinder map 或新工单/);
-    assert.ok(reviewPrompt.endsWith(draft));
-    assert.ok(f.calls().some(({ args }) => args[0] === 'pane' && args[1] === 'run' && args[2] === review.pane && args[3].includes(`--model ${model}`)));
-    const reviewerTarget = /notify --to (hms:[A-Za-z0-9_-]+)/.exec(reviewPrompt)[1];
-    selectCaller(review.pane);
-    const reported = f.run(['notify', '--to', reviewerTarget, '--task', task, '--role', 'grill', '--status', 'completed', '--summary', '检查票 A 和票 B'], { env: paneEnv(review.pane) });
+    assert.deepEqual([member.role, member.candidate, member.review, member.model, member.replyTo], ['grill', candidate, true, model, lead.pane]);
+    const prompt = getPane(member.pane).prompts[0];
+    assert.ok(prompt.includes(`你是从 grill ${candidate}`));
+    assert.match(prompt, /你的主 grill 是 agy，.*hms:/);
+    assert.match(prompt, /只读查阅代码、文档及工单/);
+    assert.doesNotMatch(prompt, /ops spawn grill --discuss/);
+    assert.ok(prompt.endsWith(first));
+    assert.ok(f.calls().some(({ args }) => args[0] === 'pane' && args[1] === 'run' && args[2] === member.pane && args[3].includes(`--model ${model}`)));
+    selectCaller(member.pane);
+    const env = paneEnv(member.pane);
+    const notify = ['notify', '--to', replyAddress(prompt), '--task', task, '--role', 'grill', '--status', 'completed', '--summary', `${candidate} 建议确认退款期限`];
+    assert.match(f.run([...notify, '--silent'], { env, expected: 1 }).stderr, /从 grill 必须.*主 grill/);
+    assert.match(f.run(['send', '--kind', 'grill', '--message', '退款期限？'], {
+      env, script: path.join(skillsDir, 'herdr-translator/scripts/translator.mjs'), expected: 1,
+    }).stderr, /从 grill.*主 grill/);
+    const reported = f.run(notify, { env });
     assert.equal(reported.delivered, true);
     assert.equal(reported.to, lead.pane);
-    assert.ok(getPane(lead.pane).prompts.at(-1).includes(`HERDR_RESULT task=${task} status=completed role=grill`));
+    const result = getPane(lead.pane).prompts.at(-1);
+    assert.ok(result.includes(`HERDR_RESULT task=${task} status=completed role=grill candidate=${candidate}`));
+    const from = /from=(hms:[\w-]+)/.exec(result)[1];
+    assert.equal(f.ref(from).pane, member.pane);
+    selectCaller(lead.pane);
+    const collected = replies('q1');
+    assert.equal(collected.ready, i === members.length - 1);
+    assert.equal(collected.replies[i].address, from);
+    assert.equal(collected.replies[i].summary, `${candidate} 建议确认退款期限`);
   }
-  assert.equal(getPane(secretary.pane_id).prompts.length, 1);
-  selectCaller(lead.pane);
+  assert.ok(getPane(secretary.pane_id).prompts.every(prompt => !prompt.includes('HERDR_RESULT')));
   const tab = f.run(['tab', ...context], { env: leadEnv });
-  for (const w of [lead, ...reviewers]) assert.ok(tab.panes.some(p => p.pane === w.pane && p.role === 'grill' && p.candidate === w.candidate && p.review === w.review));
+  for (const w of [lead, ...members]) assert.ok(tab.panes.some(p => p.pane === w.pane && p.role === 'grill' && p.candidate === w.candidate && p.review === w.review));
 
-  // 换对接人后，旧复审请求需要按新配置重新入队。
-  f.run(['ops', 'spawn', 'grill', '--review', ...context, '--task', 'map-v2', '--prompt', '第二版地图'], { env: leadEnv });
+  const second = '用户答复退款期限是七天。请查七天的起算时间。';
+  f.run(['ops', 'spawn', 'grill', '--discuss', ...context, '--task', 'q2', '--prompt', second], { env: leadEnv });
+  assert.deepEqual(replies('q2').replies.map(r => r.status), ['pending', 'pending']);
+  selectCaller(secretary.pane_id);
+  const next = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
+  for (const [i, { result }] of next.results.entries()) {
+    assert.equal(result.reused, true);
+    assert.equal(result.pane, members[i].pane);
+    assert.notEqual(result.run, members[i].run);
+    const prompt = getPane(result.pane).prompts.at(-1);
+    assert.ok(prompt.endsWith(second));
+    selectCaller(result.pane);
+    const notify = ['notify', '--to', replyAddress(prompt), '--task', result.task, '--role', 'grill'];
+    f.run([...notify, '--status', 'blocked', '--summary', '待核实支付时间'], { env: paneEnv(result.pane) });
+    selectCaller(lead.pane);
+    assert.equal(replies('q2').ready, false);
+    selectCaller(result.pane);
+    f.run([...notify, '--status', 'completed', '--summary', '支付记录有时间戳，建议确认是否从支付起算'], { env: paneEnv(result.pane) });
+    const oldReceipt = f.run([...notify, '--status', 'blocked', '--summary', '待核实支付时间'], { env: paneEnv(result.pane) });
+    assert.equal(oldReceipt.reused, true);
+  }
+  selectCaller(lead.pane);
+  assert.equal(replies('q2').ready, true);
+  assert.equal(replies('q1').replies[0].summary, 'codex 建议确认退款期限');
+
+  // 同组人选也可办理另一张票。同名的第一问单独收回复。
+  selectCaller(secretary.pane_id);
+  const otherLead = f.run(['spawn', 'grill', ...context, '--task', 'another-ticket', '--prompt', '核对另一张票'], { env: secEnv });
+  selectCaller(otherLead.pane);
+  const otherEnv = paneEnv(otherLead.pane);
+  assert.equal(f.run(['grill', 'replies', ...context, '--task', 'q1'], { env: otherEnv }).ready, false);
+  assert.match(f.run([...discuss, '--reply-to', lead.address], { env: otherEnv, expected: 1 }).stderr, /本次访谈的主 grill/);
+  const otherBatch = f.run(discuss, { env: otherEnv });
+  assert.ok(otherBatch.ops.every(op => !op.deduped));
+  selectCaller(secretary.pane_id);
+  const otherMembers = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
+  assert.ok(otherMembers.results.every(({ result }) => !result.reused && result.replyTo === otherLead.pane));
+
+  // 旧的草稿派工命令也发给全部从 grill。更换主 grill 后，队列消费时重新核对收件人。
+  selectCaller(lead.pane);
+  f.run(['ops', 'spawn', 'grill', '--review', ...context, '--task', 'map-v1', '--prompt', '第一版地图'], { env: leadEnv });
   selectCaller(secretary.pane_id);
   f.run(['record', 'update', ...context, '--set', 'grill.contact=codex', '--confirmed', '换 codex 对接'], { env: secEnv });
   const failed = f.run(['ops', 'drain', '--round', team.round], { env: secEnv });
   assert.deepEqual(failed.results.map(r => r.status), ['failed', 'failed']);
   assert.match(failed.results[0].error, /选型已变更/);
-  assert.match(failed.results[1].error, /复审结果需回报本轮主审/);
-  assert.equal(f.calls().filter(c => c.args[0] === 'pane' && c.args[1] === 'split').length, 3);
+  assert.match(failed.results[1].error, /回报必须发给本轮主 grill/);
+  assert.match(f.run(['spawn', 'grill', ...context, '--task', 'stale', '--prompt', '访谈'], { env: secEnv, expected: 1 }).stderr, /最新 context/);
+  selectCaller(lead.pane);
+  assert.match(f.run(discuss, { env: leadEnv, expected: 1 }).stderr, /最新 context/);
+  assert.equal(f.calls().filter(c => c.args[0] === 'pane' && c.args[1] === 'split').length, 6);
 });
 
 test('重启后秘书恢复 Codex 和 Claude 的未完工会话，原回报地址跟随已核实的发起者', t => {
@@ -1340,7 +1433,7 @@ test('手动 Codex 的启动 hook 和 HMS 从实时状态栏核对自身，在�
   } });
   const env = { CODEX_THREAD_ID: mainThread, HERDR_SOCKET_PATH: f.sockets.default,
     HERDR_SESSION: 'default', HERDR_PANE_ID: 'w1:p4', HERDR_TAB_ID: 'w1:t4' };
-  const team = f.run(['init', '--mode', 'complex', '--title', '核对秘书面板'], { env });
+  const team = f.run(['init', '--mode', 'complex', '--title', '核对秘书面板', '--confirmed', '选用项目里的单人 grill'], { env });
   const spawn = ['spawn', 'wayfinder', '--context', team.context, '--task', 'coordinates', '--prompt', '验证位于发起面板旁'];
   const where = f.run(['where'], { env });
   assert.deepEqual([where.herdrSession, where.herdrSocket, where.workspace, where.tab, where.pane, where.terminalId, where.sessionId],
@@ -1373,6 +1466,96 @@ test('手动 Codex 的启动 hook 和 HMS 从实时状态栏核对自身，在�
   });
   assert.match(f.run([...spawn, '--herdr-session', 'default', '--parent', 'w1:p4'], { expected: 1, env }).stderr, /终端标题和状态栏均未匹配当前 Codex 线程/);
   assert.ok(!f.calls().some(c => c.args[0] === 'pane' && c.args[1] === 'split'));
+});
+
+test('SessionStart 只向已核对的具名会话登记秘书，状态栏收起后仍能收到开窗委托', t => {
+  const thread = '01a23697-4e2c-7b53-a47b-62968834c0ff';
+  const other = '01a236ab-202b-7373-aef4-29e9b321a59a';
+  const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle' };
+  const worker = { ...pane, pane_id: 'w1:p2', terminal_id: 'worker', agent: 'claude', agent_session: { value: 'worker-session' } };
+  const f = multiSessionFixture(t, { sessions: {
+    default: { panes: [{ ...pane, terminal_id: 'other-terminal', visible: other }] },
+    main: { panes: [{ ...pane, terminal_id: 'secretary', visible: thread, visibleReads: ['', '', thread] }, worker] },
+  } });
+  const env = { CODEX_THREAD_ID: other, HERDR_SESSION: 'default', HERDR_SOCKET_PATH: f.sockets.default, HERDR_PANE_ID: pane.pane_id };
+  const script = path.join(path.dirname(hms), 'codex-session-start.mjs');
+  const hook = (source, sessionId = thread) => f.run([], { script, env,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, source }) });
+  const reports = () => f.calls().filter(c => c.args[1] === 'report-agent-session');
+  hook('startup');
+  assert.equal(f.state().sessions.main.panes[0].agent_session?.value, thread);
+  assert.equal(f.state().sessions.default.panes[0].agent_session, undefined);
+  const [report] = reports();
+  assert.equal(report.socket, f.sockets.main);
+  assert.equal(report.herdrSession, null);
+  assert.equal(report.args[2], pane.pane_id);
+  assert.equal(report.args[report.args.indexOf('--session-start-source') + 1], 'startup');
+  assert.match(report.args[report.args.indexOf('--seq') + 1], /^\d{19}$/);
+  assert.match(hook('resume').hookSpecificOutput.additionalContext, /会话 main/);
+  assert.equal(reports().length, 1);
+
+  const team = f.run(['init', '--mode', 'complex', '--title', '秘书登记', '--confirmed', '确认团队'],
+    { env: { ...env, CODEX_THREAD_ID: thread } });
+  f.mutateState(s => {
+    s.sessions.main.panes[0].visible = '';
+    s.sessions.main.panes[1].matchCaller = true;
+  });
+  const queued = f.run(['ops', 'spawn', 'pm', '--context', team.context, '--task', 'dispatch', '--prompt', '启动 PM'], {
+    env: { HERDR_SOCKET_PATH: f.sockets.main, HERDR_PANE_ID: worker.pane_id, CLAUDE_SESSION_ID: 'worker-session' },
+  });
+  assert.equal(queued.notifiedSecretary, true);
+  assert.equal(f.state().sessions.main.panes[0].prompts.length, 1);
+  assert.equal(f.state().sessions.default.panes[0].prompts, undefined);
+});
+
+test('独立配置没有启动 Hook 时，HMS 在开工和派工时分别补登记秘书和成员', t => {
+  const thread = '01a23697-4e2c-7b53-a47b-62968834c0ff';
+  const workerThread = '01a236ab-202b-7373-aef4-29e9b321a59a';
+  const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle' };
+  const f = multiSessionFixture(t, { sessions: {
+    default: { panes: [{ ...pane, terminal_id: 'other-terminal' }] },
+    main: { panes: [{ ...pane, terminal_id: 'secretary', visible: thread }],
+      launches: { [process.execPath]: { agent: 'codex', visible: workerThread } } },
+  } });
+  const env = { CODEX_THREAD_ID: thread, HERDR_PANE_ID: pane.pane_id, HERDR_SOCKET_PATH: f.sockets.default };
+  const team = f.run(['init', '--mode', 'complex', '--title', '秘书开工', '--confirmed', '确认团队'], { env });
+  assert.equal(f.state().sessions.main.panes[0].agent_session?.value, thread);
+  const child = f.run(['spawn', 'pm', '--context', team.context, '--task', 'dispatch', '--prompt', '启动 PM'], { env });
+  assert.equal(f.state().sessions.main.panes.find(p => p.pane_id === child.pane).agent_session?.value, workerThread);
+  assert.equal(f.state().sessions.default.panes[0].agent_session, undefined);
+});
+
+test('SessionStart 在同一终端切换线程或线程不唯一时不登记旧 ID', t => {
+  const thread = '01a23697-4e2c-7b53-a47b-62968834c0ff';
+  const newer = '01a236ab-202b-7373-aef4-29e9b321a59a';
+  const pane = { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle' };
+  const f = multiSessionFixture(t, { sessions: {
+    main: { panes: [{ ...pane, terminal_id: 'secretary', visible: newer, visibleReads: [thread] }] },
+    default: { panes: [{ ...pane, terminal_id: 'other-terminal', visible: '' }] },
+  } });
+  const script = path.join(path.dirname(hms), 'codex-session-start.mjs');
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: thread, source: 'resume' });
+  assert.deepEqual(f.run([], { script, input }), {});
+  f.mutateState(s => { for (const session of Object.values(s.sessions)) session.panes[0].visible = thread; });
+  assert.deepEqual(f.run([], { script, input }), {});
+  assert.ok(!f.calls().some(c => c.args[1] === 'report-agent-session'));
+});
+
+test('Herdr 接受命令但未更新 ID 时，Hook 保留已核对的坐标并说明登记失败', t => {
+  const thread = '01a23697-4e2c-7b53-a47b-62968834c0ff';
+  const previous = '01a236ab-202b-7373-aef4-29e9b321a59a';
+  const f = multiSessionFixture(t, { sessions: { main: { panes: [{
+    pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle',
+    terminal_id: 'term-main', visible: thread, agent_session: { value: previous }, ignoreReport: true,
+  }] } } });
+  const script = path.join(path.dirname(hms), 'codex-session-start.mjs');
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: thread, source: 'resume' });
+  const hook = f.run([], { script, input, stderrMatches: /未从 main\/w1:p1 读回/ });
+  assert.match(hook.hookSpecificOutput.additionalContext, /会话 main/);
+  assert.equal(f.state().sessions.main.panes[0].agent_session.value, previous);
+  f.mutateState(s => { s.sessions.main.panes[0].ignoreReport = false; });
+  f.run([], { script, input });
+  assert.equal(f.state().sessions.main.panes[0].agent_session.value, thread);
 });
 
 test('窄分屏中 Codex 通过终端标题核对发起面板', t => {
@@ -1426,7 +1609,7 @@ test('双会话共存时按目标 socket 分屏启动 wayfinder，允许跨会�
     HERDR_WORKSPACE_ID: 'w3',
     CODEX_THREAD_ID: 'main-demo-thread',
   };
-  const team = f.run(['init', '--mode', 'complex', '--title', '双会话验证',
+  const team = f.run(['init', '--mode', 'complex', '--title', '双会话验证', '--confirmed', '选用项目里的单人 grill',
     '--host', 'codex', '--host-model', 'host-model', '--host-effort', 'max', '--session-id', 'main-demo-thread'], { env: detachedDefaultEnv });
 
   // 脱离面板时，不指定会话或仅传裸 --parent 必须在创建面板前报错。
@@ -1511,7 +1694,7 @@ test('prompt、notify、close 与再派工全程钉在绑定地址的 socket，�
     HERDR_PANE_ID: 'w1:p4',
     CODEX_THREAD_ID: 'main-demo-thread',
   };
-  const team = f.run(['init', '--mode', 'complex', '--title', '地址绑定',
+  const team = f.run(['init', '--mode', 'complex', '--title', '地址绑定', '--confirmed', '选用项目里的单人 grill',
     '--host', 'codex', '--host-model', 'host-model', '--host-effort', 'max', '--session-id', 'main-demo-thread'], { env: detachedDefaultEnv });
 
   const mainChild = f.run(['spawn', 'wayfinder', '--context', team.context, '--herdr-session', 'main', '--parent', 'w1:p4',
@@ -1613,7 +1796,7 @@ test('进程归属、显式会话与原生会话 ID 冲突时均在创建面板�
     HERDR_PANE_ID: 'w3:p19',
     CODEX_THREAD_ID: 'main-demo-thread',
   };
-  const team = f.run(['init', '--mode', 'complex', '--title', '冲突校验',
+  const team = f.run(['init', '--mode', 'complex', '--title', '冲突校验', '--confirmed', '选用项目里的单人 grill',
     '--host', 'codex', '--host-model', 'host-model', '--host-effort', 'max', '--session-id', 'main-demo-thread'], { env: poisonedEnv });
 
   // 脱离面板：即使 default/w3:p19 被污染了相同的 CODEX_THREAD_ID，也绝不自动命中 default/w3:p19。

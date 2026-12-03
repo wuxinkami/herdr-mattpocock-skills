@@ -17,9 +17,9 @@ npx herdr-mattpocock-skills install --agent codex --global
 
 安装包含同仓的三个技能（`herdr-mattpocock-skills`、`herdr-setup`、`herdr-translator`）。首次引用 HMS 时按表填写项目所用的 CLI、模型和思考等级（默认 `high`）。`$herdr-setup` 将选择写入 `.agents/herdr/routing.json`，也可随时调整项目默认值。
 
-Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次。用户明确启用 `$herdr-mattpocock-skills` 后，主会话始终担任秘书，只做路由与调度、默认不读取项目代码。需求访谈、写规格和拆票由同一显式 `grill` 面板承接。原型有独立的 `prototype` 面板。秘书收到开发票后请用户选择实施方式，再交 PM 调度。
+Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次。用户明确启用 `$herdr-mattpocock-skills` 后，主会话始终担任秘书，只做路由与调度、默认不读取项目代码。用户在同一个主 grill 面板完成需求访谈、写规格和拆票。原型有独立的 `prototype` 面板。秘书收到开发票后请用户选择实施方式，再交 PM 调度。
 
-秘书在开工表确认 `grill` 本轮启用的候选、CLI、模型、思考等级和对接人。对接人起草 map 和工单，其他选中的 `grill` 成员独立审查同一稿件，由对接人汇总意见、与用户确认并统一发布。用 `$herdr-setup` 保存项目默认候选。
+需求访谈默认开一位 `grill`，由用户在开工表选择。启用多人时，用户必须点名一位主 grill，其余都是从 grill。从首问开始，主 grill 和所有从 grill 每轮先调研、讨论。每位从 grill 都把依据和建议问题发给主 grill，只有主 grill 收齐并汇总后才向用户提问。用户的答复会带入下一轮讨论。用 `$herdr-setup` 可以保存常用候选。[开工与逐轮提问](skills/herdr-mattpocock-skills/SKILL.md#grill-人选与逐轮提问)
 
 `$herdr-translator` 可独立使用，也可挂到 HMS 身份（如 `pm`、`grill`）上联动开启同标签页唯一的 `translator` 面板。翻译者给每条译文标明编号和来源。用户可输入 `#3 选方案 A`，由翻译者把这条译文的回复回传原面板。`hms tab` 可查看当前标签页的存活面板、身份和译文状态。
 
@@ -37,6 +37,8 @@ Codex 和通用 `agents` 共用 `.agents/skills`，共享路径只安装一次�
 - 全局安装使用 `~/.codex/`，Windows 使用 `%USERPROFILE%\.codex\`。设置 `CODEX_HOME` 时以该目录为准。
 - 项目未设置 `tui.terminal_title`、未设置 `tui.status_line`，或状态栏只有 `thread-id` 时，安装器从用户配置继承对应列表。若 `CODEX_HOME` 指向当前项目的 `.codex/`，则从用户默认目录读取。
 
-重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。Hook 在首个回合把 Herdr 坐标交给模型。共享 app-server 下，HMS 可从 Herdr 的终端标题核对窄分屏中的发起面板。已打开的 Codex 会话可用 `/title thread-id activity thread-name project-name` 启用本次会话的标题字段。 [Codex hook 文档](https://developers.openai.com/codex/hooks/) · [Codex 标题命令](https://learn.chatgpt.com/docs/developer-commands?surface=cli#configure-terminal-title-items-with-title)
+重新打开官方 `codex`，按 `/hooks` 的提示启用 HMS hook。首个回合，Hook 用 Codex 提供的线程 ID 核对各个 Herdr 会话的状态栏或终端标题。只有一个面板匹配时，它才向该面板所在的 Herdr 会话登记 ID，并把坐标交给模型。共享 app-server 继承的面板号不作为登记依据。
+
+如果独立的 Codex 配置目录没有这个 Hook，HMS 在秘书开工和成员收到首条派工时也会尝试补登空缺的 ID。可用 `herdr --session <会话名> agent get <面板号>` 核对 `agent_session.value`。若窄分屏看不到完整 ID，可在当前 Codex 输入 `/title thread-id activity thread-name project-name` 启用终端标题。[Codex hook 文档](https://developers.openai.com/codex/hooks/) · [Codex 标题命令](https://learn.chatgpt.com/docs/developer-commands?surface=cli#configure-terminal-title-items-with-title)
 
 再次安装会更新同一条 HMS hook。`status` 可检查登记情况。卸载时会移除安装器登记的 HMS hook。

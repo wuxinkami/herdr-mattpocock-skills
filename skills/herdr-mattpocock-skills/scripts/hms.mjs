@@ -38,7 +38,7 @@ const RECORD_COLUMNS = ['会话 ID', 'Agent 工具', '实际模型', '思考等�
 const RECORD_EXECUTION = { herdr: '显式', native: '匿名', background: '匿名' };
 const LEGACY_RECORD_DIR = '.agents/herdr';
 const RECORD_DIR = `${LEGACY_RECORD_DIR}/session`;
-const BOOL = new Set(['headless', 'force', 'takeover', 'fresh', 'json', 'help', 'direct', 'silent', 'batch', 'retry', 'review']);
+const BOOL = new Set(['headless', 'force', 'takeover', 'fresh', 'json', 'help', 'direct', 'silent', 'batch', 'retry', 'discuss', 'review']);
 
 // ---------- 通用 ----------
 
@@ -214,7 +214,10 @@ function overrideRoles(raw, changes, tools, before, choices) {
     if (name !== 'secretary' && Object.keys(fields).length === 1 && fields.skills !== undefined) Object.assign(defaults, { tool: '', model: '' });
     const role = { ...(Object.hasOwn(raw, name) ? raw[name] : defaults), ...fields };
     if (fields.candidates) for (const field of ['tool', 'model', 'effort', 'inherit']) delete role[field];
-    if (fields.selected?.length === 1 && fields.contact === undefined && role.contact !== fields.selected[0]) delete role.contact;
+    if (fields.selected && fields.contact === undefined &&
+        (!fields.selected.includes(role.contact) || (fields.selected.length > 1 && before.grill?.selected?.length === 1))) {
+      delete role.contact;
+    }
     raw[name] = role;
   }
   return raw;
@@ -231,11 +234,11 @@ function resolveBindings(raw, tools, host = {}) {
     let res = { ...own };
     if (name === 'grill' && own.candidates) {
       const selected = grillCandidateSelection(own.candidates, own.selected);
-      const contact = own.contact ?? selected[0];
+      const contact = own.contact ?? (selected.length === 1 ? selected[0] : undefined);
       if (own.contact !== undefined && !selected.includes(own.contact)) {
         throw new Error(`grill.contact 请选择本轮启用的候选，对照 grill.selected（${selected.join('、') || '待选择'}）`);
       }
-      res = { ...own, ...own.candidates[contact ?? Object.keys(own.candidates)[0]], selected, contact };
+      res = { ...own, ...(contact && own.candidates[contact]), selected, contact };
     } else if (inherit) {
       const p = visit(inherit, [...chain, name]);
       res = { tool: p.tool, model: p.model, effort: p.effort, ...own, inherits: inherit };
@@ -243,7 +246,7 @@ function resolveBindings(raw, tools, host = {}) {
     if (name === 'secretary') res = { ...res, tool: 'current', model: 'inherit', effort: 'inherit', carrier: 'current' };
     else if (name === 'grill' || name === 'prototype' || name === 'translator') res.carrier = 'herdr';
     else if (res.carrier === 'current') res.carrier = PANEL_ROLES.has(name) ? 'herdr' : 'auto';
-    if (!res.tool && res.enabled !== false) throw new Error(`身份 ${name} 缺少 tool`);
+    if (!res.tool && res.enabled !== false && !res.candidates && !res.inherits) throw new Error(`身份 ${name} 缺少 tool`);
     res.model ??= 'default';
     res.effort ||= 'high';
     res.carrier ??= 'background';
@@ -273,6 +276,7 @@ export function resolveRoles(config, { sets = [], host = {} } = {}) {
 export function checkRole(name, r, tools, caller) {
   const problems = [];
   if (r.enabled === false || r.carrier === 'current') return problems;
+  if (!r.tool && r.inherits) return [`请先确认所继承身份 ${r.inherits} 的选型`];
   const same = caller && r.tool === caller.tool && isSet(r.model) && r.model === caller.model;
   if (r.carrier === 'native' || (r.carrier === 'auto' && same)) {
     if (r.carrier === 'native' && caller && !same) problems.push('原生调用需要同工具、同型号的宿主');
@@ -340,6 +344,15 @@ export function makeSnapshot(config, { sets = [], mode = 'complex', host = {}, o
 const showVal = (v, label) => (v === 'default' ? `工具默认，${label}未核实` : v === 'inherit' ? '当前会话（未知）' : v);
 const showTool = r => (r.tool === 'current' ? '当前会话（未知）' : r.tool);
 
+function grillCandidateNote(grill, candidate) {
+  if (grill.enabled === false) return '本轮不启用';
+  if (!candidate) return '单人 grill（对接用户）';
+  if (!grill.selected.length) return '默认一位，待用户选择';
+  if (!grill.selected.includes(candidate)) return '本轮未选';
+  if (!grill.contact) return '已选，待指定主 grill';
+  return candidate === grill.contact ? '主 grill（对接用户）' : `从 grill（回报 ${grill.contact}）`;
+}
+
 export function snapshotTable(s, selected) {
   const defaultNames = s.scoped
     ? ['secretary', ...s.required]
@@ -364,10 +377,7 @@ export function snapshotTable(s, selected) {
     for (const [candidate, binding] of routes) {
       const route = { ...r, ...binding };
       const notes = checkRole(n, route, s.tools, s.host);
-      if (candidate) {
-        notes.unshift(r.enabled === false ? '本轮不启用' : !r.selected.length ? '待选择'
-          : candidate === r.contact ? '对接用户（主审）' : r.selected.includes(candidate) ? '复审' : '本轮未选');
-      }
+      if (n === 'grill') notes.unshift(grillCandidateNote(r, candidate));
       if (route.carrier === 'auto' && route.tool === s.host.tool && isSet(route.model) && route.model === s.host.model && commandProblems(s.tools[route.tool], 'headless', route).length) notes.push('仅当原生子代理可落实此配置时可用');
       if (route.inherits) notes.push(`继承 ${route.inherits}`);
       const mode = route.carrier === 'herdr' ? 'interactive' : route.carrier === 'background' ? 'headless' : null;
@@ -490,6 +500,8 @@ function roleOf(snap, role, carrier, fresh = false, candidate) {
     throw new Error('--candidate 用于本轮已选择的 grill 候选');
   }
   if (role === 'grill' && r.candidates) {
+    const problem = grillSelectionProblem(r);
+    if (problem) throw new Error(problem);
     const id = candidate ?? r.contact;
     if (!r.selected.includes(id)) throw new Error(`grill 候选 ${id ?? '尚未选择'} 未在本轮启用，请核对 grill.selected`);
     r = { ...r, ...r.candidates[id], candidate: id, review: id !== r.contact };
@@ -508,8 +520,22 @@ function grillBinding(r) {
   return { candidate: r.candidate, review: r.review, tool: r.tool, model: r.model, effort: r.effort };
 }
 
-function grillReviewers(binding) {
+function grillMembers(binding) {
   return binding?.selected?.filter(id => id !== binding.contact) ?? [];
+}
+
+function grillSelectionProblem(grill) {
+  if (!grill?.candidates) return;
+  if (!grill.selected.length) return 'grill 默认启用一位，请用户选择后填写 grill.selected';
+  if (!grill.contact) return `启用多位 grill 时，请用 grill.contact 明确指定一位主 grill。已选 ${grill.selected.join('、')}`;
+}
+
+function requireCurrentGrill(snap, context, team) {
+  if (!team?.context || team.context === context) return;
+  const { snap: current } = snapshotFrom({ context: team.context, set: [] }, team.project);
+  if (!isDeepStrictEqual(snap.roles.grill, current.roles.grill) || snap.required.includes('grill') !== current.required.includes('grill')) {
+    throw new Error(`本轮 grill 配置已变更，请用最新 context ${team.context} 派工`);
+  }
 }
 
 function launchSnapshot(snap, role, { routeFrom, headless, fresh, legacyPrototype }) {
@@ -527,8 +553,10 @@ function launchSnapshot(snap, role, { routeFrom, headless, fresh, legacyPrototyp
 }
 
 function requireDevelopmentApproval(snap, role) {
-  if (role === 'grill' && snap.roles.grill?.candidates && (!snap.confirmed || !snap.roles.grill.selected.length)) {
-    throw new Error('请秘书先向用户确认 grill.selected 启用名单及 grill.contact 对接人，用 --confirmed 记录答复');
+  if (role === 'grill') {
+    const problems = grillSelectionProblems(snap);
+    if (problems.length) throw new Error(problems.join('，'));
+    if (!snap.confirmed) throw new Error('请先让用户选择 grill 并用 --confirmed 记录答复。启用多位时还需指定主 grill（grill.contact）');
   }
   if (snap.scoped && (!snap.confirmed || !snap.required.includes(role))) {
     throw new Error(`请先核对本阶段的 ${role} 身份，用 record update --on ${role} --confirmed 记录答复`);
@@ -643,25 +671,29 @@ function prepareArgv(snap, r, mode, prompt) {
 // ---------- 直接派工 ----------
 
 function dispatchPrompt(snap, { context, role, task, parent, self, secretary, replyToRole, cwd, body, binding }) {
-  const review = role === 'grill' && binding?.review === true;
-  const roleFile = path.join(SKILL_DIR, 'roles', review ? 'grill/review.md' : role + '.md');
+  const member = role === 'grill' && binding?.review === true;
+  const roleFile = path.join(SKILL_DIR, 'roles', member ? 'grill/member.md' : role + '.md');
   const duties = /^[a-z][\w-]*$/.test(role) && fs.existsSync(roleFile)
     ? fs.readFileSync(roleFile, 'utf8').replace(/^#[^\r\n]*\r?\n/, '').trim()
     : '';
   const projectRules = path.join(snap.project, 'AGENTS.md');
   const hms = 'node ' + shellQuote(HMS);
   const lines = [`${role} · ${task}`];
-  const reviewerIds = review ? [] : grillReviewers(binding);
+  const memberIds = member ? [] : grillMembers(binding);
   if (binding?.candidate) {
-    lines.push(`本次 grill 选型：${binding.candidate}（${review ? '复审' : '对接用户的主审'}），${binding.tool} / ${binding.model} / ${binding.effort}`);
-    if (reviewerIds.length) {
-      const reviewers = reviewerIds.map(id => `${id}（${binding.candidates[id].tool} / ${binding.candidates[id].model}）`);
-      lines.push(`本轮已确认的复审选型：${reviewers.join('、')}。`);
+    lines.push(`你是${member ? '从' : '主'} grill ${binding.candidate}，使用 ${binding.tool} / ${binding.model} / ${binding.effort}。`);
+    if (member) lines.push(`你的主 grill 是 ${binding.contact}，本轮回报地址为 ${parent}。`);
+    if (memberIds.length) {
+      const roster = memberIds.map(id => {
+        const { tool, model, effort } = binding.candidates[id];
+        return `${id}（${tool} / ${model} / ${effort}）`;
+      });
+      lines.push(`向你回报的从 grill 有 ${roster.join('、')}。`);
     }
   }
-  const skills = roleEffectiveSkills(role, snap.roleConfig);
+  const skills = roleEffectiveSkills(role, snap.roleConfig).filter(name => !member || name !== TRANSLATOR_SKILL);
   if (skills.length) {
-    if (review) lines.push(`本轮技能：${skills.join('、')}。按需只读对应的已安装 SKILL.md，作为审查依据。`);
+    if (member) lines.push(`调研可参考这些技能的已安装 SKILL.md：${skills.join('、')}。提问建议经下方回报命令发给主 grill。`);
     else lines.push('本次任务使用下列技能', skills.map(name => '$' + name).join(' '), '宿主未展开技能时，读取对应的已安装 SKILL.md。');
   }
   if (duties) lines.push(duties);
@@ -678,7 +710,7 @@ function dispatchPrompt(snap, { context, role, task, parent, self, secretary, re
     );
     lines.push(`匿名子任务和 1 对 1 即时测试可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）或就地执行；与已开显式面板直接用 ${hms} prompt 点对点通信。`);
     lines.push(`仅在需要调度命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
-  } else if (role === 'grill' && !review) {
+  } else if (role === 'grill' && !member) {
     const baseFlags = [`--context ${id}`, ...(secretary ? [`--secretary ${secretary}`] : [])].join(' ');
     lines.push(
       `显式面板的开/关运维统一委托秘书队列消费，不直接操作 Herdr 开关窗：用 ${hms} ops spawn / ${hms} ops close，基础参数：`,
@@ -686,19 +718,23 @@ function dispatchPrompt(snap, { context, role, task, parent, self, secretary, re
       `交接唯一 PM 用 --reply-to secretary。用 ${self ? `--reply-to ${self}` : '--reply-to <本面板地址>'} 可显式接收子面板的业务回报。仅在用户明确授权应急时才执行顶层 ${hms} spawn --direct --op <op:…>。`,
     );
     lines.push(`匿名子任务可直接用 ${hms} native / ${hms} run（沿用 --context ${id}）执行。`);
-    if (reviewerIds.length) {
-      lines.push(`每份 map 或工单草稿交复审时，用 ${hms} ops spawn grill --review ${baseFlags} --reply-to ${self ?? '<本面板地址>'} --task '<稿件版本>' --request-id '<稳定批次号>' --prompt '<完整待审正文>'。HMS 为本轮每个复审候选分别入队。`);
+    if (memberIds.length) {
+      lines.push(
+        fs.readFileSync(path.join(SKILL_DIR, 'roles/grill/lead.md'), 'utf8').trim(),
+        `从第一个问题开始，每轮用 ${hms} ops spawn grill --discuss ${baseFlags} --reply-to ${self} --task '<本次提问轮次>' --prompt '<用户最新答复、已知事实、待查问题和资料入口>' 召集全部从 grill。每轮换任务号，重试沿用原号。`,
+        `用 ${hms} grill replies --context ${id} --task '<本次提问轮次>' 按人核对意见。ready 为 true 且讨论已确定要问的问题后，才向用户提问。`,
+      );
     }
     lines.push(`仅在需要调度命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
-  } else if (!review) {
+  } else if (!member) {
     lines.push(`匿名子任务和本任务 1 对 1 即时测试可就地或用 ${hms} native / ${hms} run（沿用 --context ${id}）执行；不要自行开关显式面板。`);
     lines.push(`仅在需要命令用法时读 ${path.join(SKILL_DIR, 'SKILL.md')}。`);
   }
   if (role === 'pm') {
     lines.push('开发期面向用户的业务、技术或行为分歧（如实现与原型/测试冲突），直接在本面板给出已核对事实、选项和推荐向用户提问（启用 $herdr-translator 时经翻译者转译），严禁向秘书发送业务确认请求或普通 prompt。');
-  } else if ((role === 'grill' && !review) || role === 'prototype') {
+  } else if ((role === 'grill' && !member) || role === 'prototype') {
     lines.push('需求与原型决策直接在本面板与用户对齐（启用 $herdr-translator 时经翻译者转译），严禁请秘书代问。');
-  } else if (parent && !review) {
+  } else if (parent && !member) {
     lines.push('遇到需要用户拍板的业务或行为分歧，先向业务负责人（通常为 PM）回报，严禁联系秘书代问。');
   }
   if (parent) {
@@ -906,7 +942,7 @@ function agentList(socket) {
   return herdr(['agent', 'list'], { socket, allowFail: true })?.result?.agents ?? [];
 }
 
-export function findCodexPanel(threadId) {
+export function findCodexPanel(threadId, { waitForReady = false } = {}) {
   if (!SESSION_UUID_RE.test(threadId ?? '')) return null;
   const deadline = Date.now() + 5_000;
   const query = (args, socket) => {
@@ -914,36 +950,74 @@ export function findCodexPanel(threadId) {
     if (remaining <= 0) throw new Error('核对 Codex 面板超时');
     return herdr(args, { socket, timeout: Math.min(remaining, 1_500) });
   };
-  const { sessions } = query(['session', 'list', '--json']);
-  if (!Array.isArray(sessions)) throw new Error('Herdr 未返回会话列表，无法核对 Codex 面板');
+  const showsThread = (socket, agent) => {
+    const { raw } = query(['pane', 'read', agent.pane_id, '--source', 'visible', '--lines', '2'], socket);
+    const ids = codexStatusThreadIds(raw);
+    return ids.size ? ids.size === 1 && ids.has(threadId) : codexTitleMatchesThread(agent, threadId);
+  };
   let match;
-  for (const { name, socket_path: socket, running } of sessions) {
-    if (!running) continue;
-    if (!path.isAbsolute(socket ?? '')) throw new Error(`Herdr 会话 ${name} 缺少可核对的 socket`);
-    const agents = query(['agent', 'list'], socket).result?.agents;
-    if (!Array.isArray(agents)) throw new Error(`Herdr 会话 ${name} 未返回 agent 列表`);
-    for (const live of agents) {
-      if (live.agent !== 'codex') continue;
-      const { raw } = query(['pane', 'read', live.pane_id, '--source', 'visible', '--lines', '2'], socket);
-      const ids = codexStatusThreadIds(raw);
-      const matchedTitle = ids.size === 0 && codexTitleMatchesThread(live, threadId);
-      if (!ids.has(threadId) && !matchedTitle) continue;
-      if (match) {
-        throw new Error(`Codex 线程 ${threadId} 匹配多个 Herdr 面板（${match.herdrSession}/${match.live.pane_id}、${name}/${live.pane_id}）`);
+  for (;;) {
+    const { sessions } = query(['session', 'list', '--json']);
+    if (!Array.isArray(sessions)) throw new Error('Herdr 未返回会话列表，无法核对 Codex 面板');
+    const running = sessions.filter(s => s.running);
+    if (!running.length) return null;
+    for (const { name, socket_path: socket } of running) {
+      if (!path.isAbsolute(socket ?? '')) throw new Error(`Herdr 会话 ${name} 缺少可核对的 socket`);
+      const agents = query(['agent', 'list'], socket).result?.agents;
+      if (!Array.isArray(agents)) throw new Error(`Herdr 会话 ${name} 未返回 agent 列表`);
+      for (const live of agents) {
+        if (live.agent !== 'codex' || !showsThread(socket, live)) continue;
+        if (match) {
+          throw new Error(`Codex 线程 ${threadId} 匹配多个 Herdr 面板（${match.herdrSession}/${match.live.pane_id}、${name}/${live.pane_id}）`);
+        }
+        match = { socket, herdrSession: name, live, sessionId: threadId };
       }
-      match = { socket, herdrSession: name, live, sessionId: threadId, matchedTitle };
     }
+    if (match) break;
+    if (!waitForReady || Date.now() + 200 >= deadline) return null;
+    sleep(200);
   }
-  if (!match) return null;
-  const { matchedTitle, ...panel } = match;
-  const { live, socket } = panel;
-  const current = query(['pane', 'get', live.pane_id], socket).result?.pane;
+  const { live, socket } = match;
+  const current = query(['agent', 'get', live.pane_id], socket).result?.agent;
   if (current?.agent !== 'codex' || !live.terminal_id || current.terminal_id !== live.terminal_id || current.pane_id !== live.pane_id ||
       !current.tab_id || current.tab_id !== live.tab_id || !current.workspace_id || current.workspace_id !== live.workspace_id) {
     throw new Error(`核对时 Herdr 面板 ${match.herdrSession}/${live.pane_id} 的终端或标签页已变更，请重试`);
   }
-  if (matchedTitle && !codexTitleMatchesThread(current, threadId)) {
-    throw new Error(`核对时 Herdr 面板 ${match.herdrSession}/${live.pane_id} 的终端标题已变更，请重试`);
+  if (!showsThread(socket, current)) {
+    throw new Error(`核对时 Herdr 面板 ${match.herdrSession}/${live.pane_id} 显示的 Codex 线程已变更，请重试`);
+  }
+  return { ...match, live: current };
+}
+
+export function registerCodexSession(threadId, { source, waitForReady = false, expected } = {}) {
+  // Herdr 原生 Hook 用 Unix 纳秒排序。旧 Hook 即使查找得慢，也不能盖过后来的会话切换。
+  const seq = ((performance.timeOrigin + performance.now()) * 1e6).toFixed(0);
+  let panel;
+  try {
+    panel = findCodexPanel(threadId, { waitForReady });
+    if (!panel) return null;
+    const { socket, live } = panel;
+    if (expected && (socket !== expected.socket || live.pane_id !== expected.pane || live.terminal_id !== expected.terminal)) return null;
+    if (reportedSessionId(live) === threadId) return panel;
+    // 开工补登只填空值。替换旧登记时，把真正的启动原因交给 Herdr 判定。
+    if (!source && live.agent_session) return panel;
+    const args = ['pane', 'report-agent-session', live.pane_id, '--source', 'herdr:codex', '--agent', 'codex',
+      '--agent-session-id', threadId, '--seq', seq];
+    if (typeof source === 'string' && source) args.push('--session-start-source', source);
+    herdr(args, { socket, timeout: 1500 });
+    // Herdr 也会对被忽略的上报返回成功，必须读回终端和 ID。
+    const current = agentInfo(socket, live.pane_id, 1500);
+    if (!current || current.agent !== 'codex' || current.pane_id !== live.pane_id ||
+        current.terminal_id !== live.terminal_id || current.tab_id !== live.tab_id || current.workspace_id !== live.workspace_id) {
+      console.error(`HMS 登记后无法核对 ${panel.herdrSession}/${live.pane_id} 的原终端，未使用该地址`);
+      return null;
+    }
+    if (reportedSessionId(current) !== threadId) {
+      throw new Error(`未从 ${panel.herdrSession}/${live.pane_id} 读回该终端的会话 ID`);
+    }
+    panel.live = current;
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error(`HMS 未能确认 Codex 会话 ${threadId} 的登记：${error.message}`);
   }
   return panel;
 }
@@ -1223,15 +1297,20 @@ export function panelSessionId(socket, agent, timeout) {
 
 function afterFirstPrompt(socket, initial, waitForId) {
   const agy = ['agy', 'gemini', 'antigravity_cli'].includes(initial.agent);
-  const ref = { bound: true, pane: initial.pane_id, terminal: initial.terminal_id, tool: initial.agent };
+  const ref = { bound: true, socket, pane: initial.pane_id, terminal: initial.terminal_id, tool: initial.agent };
   const deadline = Date.now() + (waitForId || agy ? 5000 : 0);
   for (;;) {
-    const agent = agentInfo(socket, initial.pane_id);
+    let agent = agentInfo(socket, initial.pane_id);
     if (agent?.agent) {
       checkPanelBinding(socket, ref, agent);
       const sessionId = panelSessionId(socket, agent);
       // agy 可在空面板上保留前一会话 ID，收到第一条任务才分配新 ID。
-      if (sessionId && (!agy || sessionId !== reportedSessionId(initial))) return { agent, sessionId };
+      if (sessionId && (!agy || sessionId !== reportedSessionId(initial))) {
+        if (agent.agent === 'codex' && !agent.agent_session) {
+          agent = registerCodexSession(sessionId, { expected: ref })?.live ?? agent;
+        }
+        return { agent, sessionId };
+      }
     }
     if (Date.now() >= deadline) return { agent: { ...(agent ?? initial), agent_session: undefined }, sessionId: null };
     sleep(Math.min(250, deadline - Date.now()));
@@ -1545,7 +1624,7 @@ export function inspectTab(o = {}) {
     const sender = latestSenderByTerminal.get(p.terminal_id);
     const cwd = p.foreground_cwd || p.cwd || null;
     const label = identity.role || p.name || (cwd ? path.basename(cwd) : null) || p.agent;
-    const displayRole = identity.candidate ? `${identity.role}/${identity.candidate} ${identity.review ? '复审' : '主审'}` : identity.role;
+    const displayRole = identity.candidate ? `${identity.review ? '从' : '主'} grill/${identity.candidate}` : identity.role;
     return {
       pane: p.pane_id, display: paneDisplay(p.pane_id, displayRole), terminal: p.terminal_id, self: isSelf,
       role: identity.role, roleLabel: identity.role ? (ROLE_USE[identity.role] ?? identity.role) : null,
@@ -1879,15 +1958,20 @@ function addressFromPanelData(data, { managed = false, task, pendingMember, trac
   return saveReference('hms', binding);
 }
 
-function requireGrillReviewOwner(team, binding, replyTarget) {
-  if (!binding?.review) return;
-  const { socket, pane, terminal } = replyTarget.data;
+function grillLeadRun(team, binding, { socket, pane, terminal, sessionId }) {
   const owner = panelMatchesWorkerRun(team, socket, { pane_id: pane, terminal_id: terminal });
   const contact = binding.candidates[binding.contact];
   if (owner?.role !== 'grill' || owner.config?.review || owner.config?.candidate !== binding.contact ||
-      owner.tool !== contact.tool || owner.config.model !== contact.model || owner.config.effort !== contact.effort) {
-    throw new Error('grill 复审结果需回报本轮主审面板，请将 --reply-to 指向发起该份草稿的主审');
+      owner.tool !== contact.tool || owner.config.model !== contact.model || owner.config.effort !== contact.effort ||
+      (owner.sessionId && sessionId && owner.sessionId !== sessionId)) {
+    throw new Error(`从 grill 的回报必须发给本轮主 grill ${binding.contact}，请核对主 grill 的面板地址`);
   }
+  return owner;
+}
+
+function grillMemberAddress(project, run) {
+  if (!run?.panel?.terminal || run.panel.closed) return null;
+  return addressFromPanelData(run.panel, { managed: true, tracking: { project, run: run.id } });
 }
 
 function executeSpawn(o, {
@@ -1913,15 +1997,18 @@ function executeSpawn(o, {
     }
   }
   const launch = launchSnapshot(snap, role, o);
-  if (role === 'grill' && snap.roles.grill?.candidates) requireDevelopmentApproval(snap, role);
+  if (role === 'grill') requireDevelopmentApproval(snap, role);
   const r = roleOf(launch, role, 'herdr', o.fresh, o.candidate);
   const selectedGrill = grillBinding(r);
   if (o.expectedGrill && !isDeepStrictEqual(o.expectedGrill, selectedGrill)) {
     throw new Error('该请求的 grill 选型已变更，请基于当前已确认的候选重新派工');
   }
   const { socket, live: parent, sessionId: senderId } = caller;
-  const singleton = !o.fresh && singletonRole(snap.mode, role);
-  const name = singleton ? singletonName(snap.roundId, role, r) : (o.name ?? `hms-${crypto.randomUUID().slice(0, 8)}`);
+  const replyTarget = resolveReplyTarget(o, team, caller, { replyToArg: o.replyTo, replyToData });
+  const lead = r.review && grillLeadRun(team, r, replyTarget.data);
+  const singleton = !o.fresh && (singletonRole(snap.mode, role) || (lead && !o.name));
+  const scope = lead ? [snap.roundId, lead.id, r.candidate] : snap.roundId;
+  const name = singleton ? singletonName(scope, role, r) : (o.name ?? `hms-${crypto.randomUUID().slice(0, 8)}`);
   if (!NAME_RE.test(name)) throw new Error('面板名须匹配 [a-z][a-z0-9_-]{0,31}');
 
   // 索引会原子替换，单例锁使用稳定的目录。
@@ -1931,8 +2018,6 @@ function executeSpawn(o, {
     if (lockPanelCommands(lock)) return null;
   }
 
-  const replyTarget = resolveReplyTarget(o, team, caller, { replyToArg: o.replyTo, replyToData });
-  requireGrillReviewOwner(team, r, replyTarget);
   const secPanel = team
     ? (isCallerRoundSecretary(o, team, caller) ? caller : findLiveSecretaryPanel(team, socket, o.secretary))
     : null;
@@ -2016,7 +2101,7 @@ function executeSpawn(o, {
   const cwd = reused ? actualCwd : path.resolve(o.cwd ?? process.cwd());
   const run = team && store.startRun(team.project, team.id, {
     task: o.task, role, tool: r.tool, carrier: 'herdr', cwd: cwd ?? process.cwd(), prompt: o.prompt,
-    config: { model: r.model, effort: r.effort, name, ...(selectedGrill && { candidate: r.candidate, review: r.review }) },
+    config: { model: r.model, effort: r.effort, name, ...(selectedGrill && { candidate: r.candidate, review: r.review }), ...(lead && { leadRun: lead.id }) },
     parent: panelData(socket, parent, senderId ?? panelSessionId(socket, parent)),
     replyTo: replyTarget.data,
     requester: requesterData,
@@ -2105,18 +2190,20 @@ function cmdSpawn(o) {
     const found = store.getOp(team.project, o.op);
     if (!found || found.round !== team.id || found.action !== 'spawn') throw new Error(`队列请求 ${o.op} 不存在或与本轮 spawn 不符`);
     if (found.status === 'completed') return out({ ...found.result, op: found.id, reusedOp: true });
+    if (lockPanelCommands(path.dirname(team.record))) return;
     linkedOp = store.claimOp(team.project, found.id, { retry: true });
     if (!linkedOp) throw new Error(`队列请求 ${o.op} 正在处理中或不可认领`);
   }
   const existingRun = linkedOp?.linkedRunId ? store.getRun(team.project, linkedOp.linkedRunId) : null;
   try {
+    if (role === 'grill') requireCurrentGrill(snap, o.context, team);
     const expectedGrill = linkedOp?.payload.grillBinding;
     if (expectedGrill) {
       if (o.candidate !== undefined && o.candidate !== expectedGrill.candidate) throw new Error('使用原队列请求的 grill 候选重试');
       o = { ...o, candidate: expectedGrill.candidate, expectedGrill };
     }
     const result = executeSpawn(o, {
-      role, context: o.context, snap, team, caller, existingRun,
+      role, context: o.context, snap, team, caller, existingRun, skipLock: Boolean(linkedOp),
       ...(expectedGrill && { replyToData: linkedOp.replyTo, requesterData: linkedOp.requester }),
       onRunCreated: linkedOp ? run => store.updateOp(team.project, linkedOp.id, { linkedRunId: run.id }) : null,
     });
@@ -2256,10 +2343,12 @@ function cmdNotify(o) {
   const team = run && store.getRound(ref.project, run.round);
   const owner = run?.replyTo ?? run?.parent;
   const ownerSession = owner?.sessionId ?? owner?.session;
+  const grillMember = run?.role === 'grill' && run.config?.review;
   const targetIsSecretary = o.silent === true ||
     Boolean(run && (ref.targetRole === 'secretary' || owner?.targetRole === 'secretary' ||
       (team && owner && isSecretaryIdentity(team, owner.tool, ownerSession))));
   if (targetIsSecretary) {
+    if (grillMember) throw new Error('从 grill 必须用派工中的 notify 地址直接向主 grill 回报，请移除 --silent');
     const report = run && store.recordReport(ref.project, run.id, { ...o, deliveryMode: 'silent' });
     out({
       delivered: false, silent: true, recorded: Boolean(report),
@@ -2274,7 +2363,9 @@ function cmdNotify(o) {
   if (report?.deliveredAt) return out({ delivered: true, deliveryStatus: 'accepted', report: report.id, task: o.task, reused: true });
   requireHerdr();
   const socket = selected || targetSocket(o, target);
-  const text = `HERDR_RESULT task=${o.task} status=${o.status} role=${o.role}${o.result ? ' result=' + o.result : ''} summary=${o.summary}`;
+  const from = grillMember && grillMemberAddress(ref.project, run);
+  const sender = grillMember ? ` candidate=${run.config.candidate}${from ? ' from=' + from : ''}` : '';
+  const text = `HERDR_RESULT task=${o.task} status=${o.status} role=${o.role}${sender}${o.result ? ' result=' + o.result : ''} summary=${o.summary}`;
   const deadline = Date.now() + Math.min(waitMs, 60000);
   for (;;) {
     const live = panelTarget(socket, target);
@@ -2415,8 +2506,9 @@ function notifyOpsWake(team, ops, requester, action, explicitSecretary) {
 function cmdOpsSpawn(o) {
   requireHerdr();
   need(o, 'context');
-  if (o.review && (currentRole(o._[2]) !== 'grill' || o.batch || o.items || o.candidate !== undefined || o.name)) {
-    throw new Error('--review 用于 ops spawn grill，为本轮全部复审候选自动生成独立任务');
+  const allGrillMembers = o.discuss || o.review;
+  if (allGrillMembers && (currentRole(o._[2]) !== 'grill' || o.batch || o.items || o.candidate !== undefined || o.name)) {
+    throw new Error('--discuss 和 --review 用于 ops spawn grill，分别派给每位已选的从 grill');
   }
   const { snap } = snapshotFrom({ context: o.context, set: [] }, projectRoot(o));
   const record = recordPath(snap);
@@ -2462,6 +2554,9 @@ function cmdOpsSpawn(o) {
     }];
   }
 
+  if (rawItems.some(item => currentRole(item.role) === 'grill' && !(item.role === 'wayfinder' && item.routeFrom !== undefined))) {
+    requireCurrentGrill(snap, o.context, team);
+  }
   const cliHasDelta = Boolean(o.set.length || o.on || o.off);
   const delta = cliHasDelta ? {
     baseContext: o.context,
@@ -2486,13 +2581,13 @@ function cmdOpsSpawn(o) {
     previewSnap = delta.confirmed ? confirmSnap(nextSnap, delta.confirmed) : nextSnap;
   }
 
-  if (o.review) {
+  if (allGrillMembers) {
     requireDevelopmentApproval(previewSnap, 'grill');
-    const reviewers = grillReviewers(previewSnap.roles.grill);
-    if (!reviewers.length) throw new Error('本轮 grill 没有启用复审候选');
-    const [draft] = rawItems;
-    rawItems = reviewers.map(candidate => ({ ...draft, candidate, task: `${draft.task}/${candidate}`,
-      requestId: draft.requestId ? `${draft.requestId}:${candidate}` : undefined }));
+    const members = grillMembers(previewSnap.roles.grill);
+    if (!members.length) throw new Error('本轮只有一位 grill，由用户选定的 grill 直接提问');
+    const [topic] = rawItems;
+    rawItems = members.map(candidate => ({ ...topic, candidate, task: `${topic.task}/${candidate}`,
+      requestId: topic.requestId ? `${topic.requestId}:${candidate}` : undefined }));
   }
 
   const preparedOps = [];
@@ -2514,11 +2609,14 @@ function cmdOpsSpawn(o) {
     const explicitReply = item.replyTo ?? o.replyTo;
     const defaultReplyArg = explicitReply ?? ((role === 'pm' || role === 'translator') ? 'secretary' : undefined);
     const replyTarget = resolveReplyTarget(o, team, caller, { replyToArg: defaultReplyArg });
-    requireGrillReviewOwner(team, binding, replyTarget);
+    const lead = binding?.review && grillLeadRun(team, binding, replyTarget.data);
+    if (lead && callerRun?.role === 'grill' && callerRun.id !== lead.id) {
+      throw new Error('请在本次访谈的主 grill 面板发起讨论，并将回报地址指向自己');
+    }
     const selectedGrill = binding && grillBinding(binding);
     const reqId = item.requestId ?? (o.requestId ? (rawItems.length === 1 ? o.requestId : `${o.requestId}:${i}`) : null);
     preparedOps.push({
-      requestId: reqId,
+      requestId: o.discuss ? `${singletonName(lead.id, 'grill', binding)}:${reqId ?? item.task}` : reqId,
       action: 'spawn',
       requester: requesterData,
       replyTo: { ...replyTarget.data, targetRole: replyTarget.role === 'secretary' ? 'secretary' : undefined, role: replyTarget.role },
@@ -2833,6 +2931,29 @@ function cmdLs(o) {
     sessions: store.roundMembers(team.project, team.id).map(memberCells), runs, live });
 }
 
+function cmdGrill(o) {
+  if (o._[1] !== 'replies') throw new Error('用法：hms grill replies --context C --task 提问轮次');
+  need(o, 'context', 'task');
+  const team = selectRound(o);
+  if (!team) throw new Error('grill replies 用于团队模式的多人讨论');
+  const { snap } = snapshotFrom({ context: team.context, set: [] }, team.project);
+  requireDevelopmentApproval(snap, 'grill');
+  const grill = roleOf(snap, 'grill', 'herdr');
+  const members = grillMembers(grill);
+  if (!members.length) throw new Error('本轮只有一位 grill，由用户选定的 grill 直接提问');
+  const caller = senderPanel(o);
+  const lead = grillLeadRun(team, grill, panelData(caller.socket, caller.live, caller.sessionId));
+  const runs = store.grillReplies(team.project, team.id, lead.id, o.task);
+  const replies = members.map(candidate => {
+    const task = `${o.task}/${candidate}`;
+    const { tool, model, effort } = grill.candidates[candidate];
+    const run = runs.find(r => r.candidate === candidate && r.tool === tool && r.model === model && r.effort === effort);
+    return { candidate, task, status: run?.status ?? 'pending', run: run?.id ?? null, address: grillMemberAddress(team.project, run),
+      summary: run?.summary ?? null, result: run?.result ?? null };
+  });
+  out({ task: o.task, lead: grill.contact, ready: replies.every(r => r.status === 'completed'), replies });
+}
+
 const sessionKey = (tool, id) => validSessionId(id) ? JSON.stringify([nativeTool(tool), id]) : null;
 
 function recoveryPanels(socket, needed) {
@@ -3006,8 +3127,9 @@ function developmentProblems(snap) {
 function grillSelectionProblems(snap) {
   const grill = snap.roles.grill;
   if (!grill?.candidates || grill.enabled === false) return [];
-  if (!grill.selected.length) return ['请秘书确认本轮 grill 启用名单（grill.selected）和用户对接人（grill.contact）'];
-  if (grill.selected.length > 1 && snap.mode !== 'complex') return ['多位 grill 通过团队运维队列派发复审和回报，请使用 --mode complex'];
+  const problem = grillSelectionProblem(grill);
+  if (problem) return [problem];
+  if (grill.selected.length > 1 && snap.mode !== 'complex') return ['多位 grill 通过团队运维队列逐轮讨论和回报，请使用 --mode complex'];
   return grill.selected.flatMap(id => checkRole('grill', { ...grill, ...grill.candidates[id] }, snap.tools, snap.host)
     .map(problem => `grill/${id}: ${problem}`));
 }
@@ -3055,7 +3177,7 @@ function createTeamRecord(snap, title, promote) {
 
 function initRound(o) {
   const { snap: initial, changed, promote } = snapshotFrom(o, projectRoot(o));
-  const changesGrillSelection = changed?.includes('grill') && initial.roles.grill?.candidates;
+  const changesGrillSelection = changed?.includes('grill') && initial.roles.grill;
   if ((initial.confirmed && changed?.length && (initial.mode === 'complex' || changesGrillSelection)) || o._[1] === 'confirm') need(o, 'confirmed');
   const snap = o.confirmed ? confirmSnap(initial, o.confirmed) : initial;
   const title = sanitizeTitle(snap.title ?? o.title ?? o.recap ?? '团队');
@@ -3063,6 +3185,9 @@ function initRound(o) {
   const reference = snap.mode === 'complex' && !existing
     ? createTeamRecord(snap, title, promote)
     : roundReference(snap, title, existing ? recordPath(snap, existing) : null);
+  if (!o.context && snap.host?.tool === 'codex' && snap.host.sessionId === process.env.CODEX_THREAD_ID) {
+    registerCodexSession(snap.host.sessionId);
+  }
   out({ ...reference, confirmed: snap.confirmed, changed });
 }
 
@@ -3102,8 +3227,9 @@ const HELP = `hms — Herdr 角色调度
   resolve [--mode simple|complex] [--host T --host-model M --host-effort E] [--set role.field=value] [--on a,b] [--off a,b]
   resolve --context C --set role.model=M                 仅展示受影响的身份
   resolve --context C --set ROLE.skills=SKILL1,SKILL2     预览该身份的本轮技能，可重复 --set 来配置多个身份
-  resolve --on grill [--set grill.selected=ID1,ID2] [--set grill.contact=ID2]
-                                                        展示 grill 候选、参与名单和对接人
+  resolve --on grill [--set grill.selected=ID]           默认由用户选择一位 grill
+  resolve --on grill --set grill.selected=ID1,ID2 --set grill.contact=ID2
+                                                        多人时必须指定一位主 grill
   resolve --on grill --set 'grill.candidates={...}'        按名称新增或更新本轮候选
   init [--title 简称] [同 resolve 的配置] [--session-id ID] [--confirmed 用户答复]
                                                         返回本轮短 ID，团队模式建库及会话索引
@@ -3115,7 +3241,8 @@ const HELP = `hms — Herdr 角色调度
                                                         查看当前标签页的存活面板与身份（合并 SQLite 与手动登记）
   spawn ROLE --context C --task ID --prompt 正文 [--reply-to 地址|secretary] [--direct] [--herdr-session NAME] [--parent PANE或地址] [--session-id ID] [--fresh --cwd DIR] [--route-from ROLE] [--candidate ID]
   ops spawn ROLE --context C --task ID --prompt 正文 [--reply-to 地址|secretary] [--cwd DIR] [--fresh] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址] [--candidate ID]
-  ops spawn grill --review --context C --task ID --prompt 草稿 [--reply-to 主审地址] [--request-id ID]
+  ops spawn grill --discuss --context C --task 提问轮次 --prompt 调研材料 [--reply-to 主grill地址] [--request-id ID]
+  grill replies --context C --task 提问轮次                主 grill 核对本次提问的每位从 grill 回报
   ops spawn --context C --batch [--reply-to 地址|secretary] [--request-id ID] [--set ... --on ... --confirmed 答复] [--secretary 地址] < items.json
   ops close 地址... [--round R | --context C] [--force] [--takeover] [--request-id ID] [--secretary 地址]
   ops drain --round R [--op op:…] [--retry]             仅秘书消费显式面板开/关队列，结果写入队列并在当前输出显示
@@ -3135,8 +3262,8 @@ const HELP = `hms — Herdr 角色调度
 where 核对当前发起面板，团队模式下显式面板的开/关由秘书通过 ops drain 消费（非秘书用 ops spawn / ops close 入队，仅在用户明确授权应急时加 --direct）。
 目标为秘书的 notify 自动静默写入 SQLite，不唤醒秘书；非秘书成员禁止向秘书发送普通 prompt。
 --route-from ROLE 为显式 prototype 面板借用项目 roles.ROLE 的工具、模型和等级。
---candidate ID 用于 grill。默认派给用户指定的对接人。复审回报给对接人，批量任务用 candidate 指定候选。
---review 将同一草稿分别交给本轮所有已选复审模型，每个任务号和 request-id 追加候选名称。
+--candidate ID 用于 grill。默认派给主 grill。指定从 grill 时，回报地址必须属于本次访谈的主 grill。
+--discuss 把本次提问的材料发给全部从 grill，按主面板、提问轮次和候选区分任务。旧命令 --review 也可将草稿交给全部从 grill。
 --fresh 用项目的 frontend 或 backend 等身份配置，在本票 worktree 开显式新面板。--project DIR 指定主项目。`;
 
 export function main(argv) {
@@ -3146,7 +3273,7 @@ export function main(argv) {
     o.legacyPrototype = o._[1] === 'wayfinder' && o.routeFrom !== undefined;
     o._[1] = o.legacyPrototype ? 'prototype' : currentRole(o._[1]);
   }
-  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, tab: cmdTab, spawn: cmdSpawn, ops: cmdOps, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
+  const table = { init: initRound, resolve: cmdResolve, argv: cmdArgv, where: cmdWhere, tab: cmdTab, spawn: cmdSpawn, ops: cmdOps, grill: cmdGrill, prompt: cmdPrompt, native: cmdNative, run: cmdRun, notify: cmdNotify, close: cmdClose, ls: cmdLs, record: cmdRecord, recover: cmdRecover };
   if (!cmd || o.help || cmd === 'help') return out(HELP);
   if (cmd === 'config') {
     const project = o.context ? snapshotFrom(o, projectRoot(o)).snap.project : projectRoot(o);
@@ -3163,7 +3290,7 @@ export function main(argv) {
   if (o.candidate !== undefined && !['argv', 'spawn'].includes(cmd) && !(cmd === 'ops' && o._[1] === 'spawn')) {
     throw new Error('--candidate 用于 argv grill、spawn grill 和 ops spawn grill');
   }
-  if (o.review && !(cmd === 'ops' && o._[1] === 'spawn')) throw new Error('--review 用于 ops spawn grill');
+  if ((o.discuss || o.review) && !(cmd === 'ops' && o._[1] === 'spawn')) throw new Error('--discuss 和 --review 用于 ops spawn grill');
   if (!table[cmd]) throw new Error(`未知命令 ${cmd}；运行 hms help 查看用法`);
   return table[cmd](o);
 }

@@ -265,6 +265,17 @@ export function roundRuns(project, id) {
   return access(project, { query: sql`SELECT * FROM runs WHERE round_id = ${id} ORDER BY seq` }).map(decodeRun);
 }
 
+export function grillReplies(project, round, leadRun, question) {
+  const rows = access(project, { query: sql`SELECT r.id, r.tool, r.panel,
+      json_extract(r.config, '$.candidate') AS candidate, json_extract(r.config, '$.model') AS model,
+      json_extract(r.config, '$.effort') AS effort, r.status, r.summary, r.result
+    FROM runs AS r
+    WHERE r.round_id = ${round} AND json_extract(r.config, '$.leadRun') = ${leadRun}
+      AND r.task = ${question} || '/' || json_extract(r.config, '$.candidate')
+    ORDER BY r.seq DESC` });
+  return rows.map(row => ({ ...row, panel: JSON.parse(row.panel) }));
+}
+
 export function closePanel(project, panel) {
   const { socket, pane, terminal } = panel;
   access(project, { write: sql`UPDATE runs SET panel = json_set(panel, '$.closed', json('true'))
@@ -275,6 +286,7 @@ export function closePanel(project, panel) {
 export function recordReport(project, run, { status, summary, result, deliveryMode = 'push' }) {
   const mode = deliveryMode === 'silent' ? 'silent' : 'push';
   const id = shortId('msg', JSON.stringify([run, status, summary, result]));
+  // 重发旧回报时保留该任务后来提交的状态和结论。
   const [report] = access(project, { write: sql`
     INSERT INTO reports (id, run_id, status, summary, result, delivery_mode)
       VALUES (${id}, ${run}, ${status}, ${summary}, ${result}, ${mode})
@@ -282,7 +294,7 @@ export function recordReport(project, run, { status, summary, result, deliveryMo
         delivery_mode = CASE WHEN reports.delivered_at IS NULL AND excluded.delivery_mode = 'silent'
           THEN 'silent' ELSE reports.delivery_mode END;
     UPDATE runs SET status = ${status}, summary = ${summary}, result = ${result}
-      WHERE id = ${run};`,
+      WHERE id = ${run} AND ${id} = (SELECT id FROM reports WHERE run_id = ${run} ORDER BY rowid DESC LIMIT 1);`,
   query: sql`SELECT id, delivery_mode AS deliveryMode, delivered_at AS deliveredAt FROM reports WHERE id = ${id}` });
   return report;
 }

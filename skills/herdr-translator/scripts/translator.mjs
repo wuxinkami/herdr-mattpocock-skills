@@ -150,6 +150,11 @@ function cmdSend(o) {
   if (!KINDS.has(kind)) throw new Error('--kind 仅支持 final、grill 或 retroactive');
 
   const tab = inspectTab(o);
+  const selfPane = tab.panes.find(p => p.self);
+  if (!selfPane) throw new Error('无法确认当前发言面板');
+  if (selfPane.role === 'grill' && selfPane.review) {
+    throw new Error('从 grill 请用本轮派工的 notify 地址向主 grill 回报。由主 grill 汇总后向用户提问');
+  }
   if (tab.translatorConflict) {
     const panes = tab.translators.map(t => t.display).join('、');
     throw new Error(`当前标签页存在多个翻译者面板（${panes}），请先在目标翻译者面板运行 register --replace 确定唯一翻译者`);
@@ -157,8 +162,6 @@ function cmdSend(o) {
   if (!tab.translator) {
     throw new Error(`当前标签页（${tab.tab}）未找到翻译者面板`);
   }
-  const selfPane = tab.panes.find(p => p.self);
-  if (!selfPane) throw new Error('无法确认当前发言面板');
   if (tab.translator.pane === selfPane.pane && tab.translator.terminal === selfPane.terminal) {
     throw new Error('当前面板就是翻译者自身，不能向自己发送待译消息');
   }

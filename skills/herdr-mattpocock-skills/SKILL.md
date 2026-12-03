@@ -15,12 +15,12 @@ disable-model-invocation: true
 HMS 严格拆分为**控制面（秘书）**与**业务面（`grill` / `pm` / 实现者）**：
 - **秘书（`secretary`）= 唯一的显式 Herdr 面板运维队列消费者 + 团队选型配置 + 用户 1 对多路由器**：接收用户指令、维护本轮配置、通过 `hms ops drain` 统一执行显式面板的开/关与启动排障、向全队广播用户意图及按需用 `hms ls` / `hms tab` 统计进度。**默认禁止读取项目源码、仓库文档或自行做代码搜索、需求拆解、技术分析与实现**（仅当用户在当前消息明确点名要求秘书亲自看某文件时破例）。调度完面板即回归**纯被动待命**，仅被用户指令或 `HMS_OPS` 面板运维队列唤醒；目标为秘书的 `notify` 自动静默写入 SQLite，不唤醒秘书；收到任何要求代转用户开发/代码/业务确认的请求一律硬拒绝并退回原面板。
 - **PM（`pm`）= 技术总监与开发期单一用户入口**。进入 `implement` / `implement-spec` 后直接面向用户对齐所有开发期行为、技术或代码分歧（启用 `$herdr-translator` 时经翻译者转译）。显式面板通过 `hms ops spawn` / `hms ops close` 委托秘书开关，与已开成员用 `hms prompt` 和 `hms notify` 点对点沟通，匿名 subagent 与 1 对 1 即时测试直接调用。
-- **需求对齐（`grill`）**：承接 `wayfinder`、`grill-me`、`grill-with-docs`、`to-spec`、`to-tickets`，直接向用户提问；可选多套模型，由主审起草并统一发布，其他选中的 `grill` 独立复审。需要开复审、其他票面板或收尾拉起唯一 `pm` 时，用 `hms ops spawn` 委托秘书开窗。
+- **需求对齐（`grill`）** 承接 `wayfinder`、`grill-me`、`grill-with-docs`、`to-spec`、`to-tickets`。用户默认选一位。启用多人时，主 grill 召集全部从 grill 逐轮调研讨论，汇总后向用户提问。开其他面板和交接唯一 `pm` 时，用 `hms ops spawn` 委托秘书开窗。
 
 | 用户要做的事 | 执行者与会话 |
 | --- | --- |
 | `grill-me`、`grill-with-docs`、`grilling`、`to-spec`、`to-tickets` | 由秘书开显式 `grill` 面板，用户在里面直接回答。跟进同一需求时复用原面板。 |
-| 用 `wayfinder` 建图与推进 map | 先由秘书开 `grill` 主审面板建图并派匿名 research。推进 map 时，只给 map 则按依赖选下一张可办票开主办面板（普通决策票 `grill`、原型票 `prototype`）；主审按本轮已选模型安排每份 map 和工单的复审。用户明确指定整批无依赖票时，用 `hms ops spawn --batch` 委托秘书一次开多张面板；整图收敛后由主 `grill` 汇总写规格与拆票。 |
+| 用 `wayfinder` 建图与推进 map | 秘书开主 grill 面板建图，主 grill 可派匿名 research。只给 map 时，按依赖选下一张可办票。普通决策票由该票的主 grill 办理，原型票交给 `prototype`。用户明确指定整批无依赖票时，用 `hms ops spawn --batch` 委托秘书一次开多张面板。整图收敛后由主 grill 汇总规格与工单。 |
 | 独立做原型，或某个设计问题要看原型 | 由秘书直接开、或由 `pm`/`grill` 经 `hms ops spawn prototype` 委托秘书开显式 `prototype` 面板。在原型面板体验并确认，结论回业务负责人。 |
 | `implement` 或 `implement-spec` | 由秘书直接开、或由收敛 `grill` 经 `hms ops spawn pm` 委托秘书开全队唯一显式 `pm`。开发期由 `pm` 编排实现者：显式成员（前后端、自定义测试/构建等）经 `hms ops spawn` / `hms ops close` 委托秘书开关（`--reply-to` 直绑 `pm`），匿名角色（`searcher`、`reviewer`、`designer`、`merger`）与 1 对 1 即时测试由 `pm` 或实现者直调。 |
 | 为面向用户的发言启用翻译（`$herdr-translator`） | `translator` 默认不启用。当本阶段任一启用身份挂载 `herdr-translator` 技能或用户显式开启时，由秘书用 `hms tab` 检查当前标签页。已有手动翻译者则复用借用面板，否则由秘书核对配置并派同标签页唯一显式 `translator`（自动注入 `$herdr-translator`）。`translator` 跨阶段服务各发言方，整轮收尾时由秘书关闭自己启动的面板。 |
@@ -31,7 +31,7 @@ HMS 严格拆分为**控制面（秘书）**与**业务面（`grill` / `pm` / �
 
 开工前，用户可为任意内置或自定义身份（如 `tester`、`checker`、`build-checker`）指定本轮使用的工具、模型、思考等级、载体（如 `.carrier=herdr` 按需切显式）和一个或多个技能。将用户指定的技能名填入该身份的「本轮技能」栏，可一次登记多个身份，也可提前填写尚未启用的身份。用户明确要求长期使用时，再通过 `$herdr-setup` 将同一选择保存为项目默认。
 
-秘书开窗口时，HMS 将接收身份选定的每个技能以 `$技能名` 写入首条派工消息，与任务正文一起发送。秘书自身的本轮技能在当前主会话使用。
+秘书开窗口时，HMS 把接收身份的本轮技能和任务正文一起发送。执行技能的面板收到 `$技能名`。从 grill 收到可供调研参考的技能名称，面向用户的翻译由主 grill 使用。秘书在当前主会话使用自己的技能。
 
 首次派工运行 `hms config`，已有本轮 `ctx:…` 就沿用。按阶段只核对新增或变更的身份、CLI、模型、思考等级和本轮技能，用户亲自点名的配置计作该项确认。开发期若 `pm` 计划新增本轮未确认选型的身份，由 `pm` 在当前面板向用户确认一次，再将 `--on` / `--set` / `--confirmed` 随 `hms ops spawn` 一并入队由秘书原子更新并开窗（已配好选型的同身份多开直接静默入队）。
 
@@ -49,14 +49,20 @@ hms spawn "$target_role" --context "$context" --task "$task" --prompt "$prompt"
 
 同轮更改时用 `hms resolve --context "$context"` 预览，给 `hms record update --context "$context" --confirmed "$reply"` 传相同选项。用 `--set "${assigned_role}.skills="` 清空该身份的本轮列表，`--on`、`--off` 控制本轮启用的身份。将返回的新 context 传给仍在派工的成员。
 
-### grill 多模型审查
+### grill 人选与逐轮提问
 
-秘书在首次开窗前，用 `hms resolve --on grill` 把 `grill` 的候选名称、CLI、模型和思考等级列在开工身份表里。让用户在同一次确认中指定本轮参与的候选、其中谁负责对接用户，以及要新增或修改的选型。例如用户说「开 codex、agy、claude，agy 对接」，就把 `grill.selected` 填为 `codex,agy,claude`，把 `grill.contact` 填为 `agy`。对接人担任主审，其他已选候选各自复审。单选时由该候选对接，多选时使用团队模式。
+秘书在首次开窗前，用 `hms resolve --on grill` 展示候选名称、CLI、模型和思考等级。默认开一位，由用户选择。只有一套配置时，用户确认该配置即可开窗。选了多位时，必须由用户点名其中一位担任主 grill，其余都是从 grill。用户已给出人选时直接记录。例如「开 codex、agy、claude，agy 对接」对应 `grill.selected=codex,agy,claude` 和 `grill.contact=agy`。
 
 新增或调整的候选用 `grill.candidates` 传 JSON 对象。每个键是候选名称，每行填写 `tool`、`model` 和 `effort`，同名行会更新。原来只有一套未命名的 `grill` 选型时，为本轮要用的每套选型填写名称和配置。用户要求保存为项目默认时用 `$herdr-setup`。
 
 ```bash
-opts=(--on grill --set "grill.selected=$selected_candidates" --set "grill.contact=$contact_candidate")
+opts=(--on grill)
+if [[ -n "${selected_candidates:-}" ]]; then
+  opts+=(--set "grill.selected=$selected_candidates")
+fi
+if [[ -n "${contact_candidate:-}" ]]; then
+  opts+=(--set "grill.contact=$contact_candidate")
+fi
 if [[ -n "${grill_candidates_json:-}" ]]; then
   opts+=(--set "grill.candidates=$grill_candidates_json")
 fi
@@ -65,9 +71,16 @@ context=$(hms init "${opts[@]}" --title "$title" --confirmed "$reply" | jq -er '
 hms spawn grill --context "$context" --task "$task" --prompt "$prompt"
 ```
 
-已有本轮 context 时，把相同选项用于 `resolve --context` 和 `record update --context`，从简单模式切到多模型时加 `--mode complex`。后续 map 和工单沿用本轮已确认的选型，变更时秘书重新确认并发出新的 context。
+已有本轮 context 时，把相同选项用于 `resolve --context` 和 `record update --context`。从简单模式切到多人时加 `--mode complex`。已确认的人选沿用到后续提问和工单，用户变更人选时由秘书更新 context。
 
-主审每次起草 map、决策票结论或开发工单后，用 `hms ops spawn grill --review --context "$context" --task "$draft_version" --request-id "$review_batch" --prompt "$draft" --reply-to "$self"` 一次委托全部已选复审模型。需要单独补审时用 `--candidate "$candidate"`，批量任务也可填 `candidate` 字段。HMS 根据候选选择注入 `grill` 的主审或复审职责。独立复审完成后由主审汇总意见、直接与用户确认审定稿，再由主审统一发布。
+多人访谈从首问开始。主 grill 为每次提问取一个新的任务号，把用户最新答复、资料入口和待查问题发给全部从 grill，自己同时调研。下例在主 grill 面板运行。
+
+```bash
+hms ops spawn grill --discuss --context "$context" --task "$question_id" --prompt "$brief"
+hms grill replies --context "$context" --task "$question_id"
+```
+
+秘书消费队列后，每位从 grill 都收到自己的任务号和主 grill 的回报地址。重试同一轮用原任务号，下一轮复用本次访谈的从 grill 面板。每条回报把成员名称、面板地址、证据和建议发给主 grill。主 grill 按名单核对，缺材料时补材料，有分歧时直接找对应成员讨论。只有本轮 `ready` 为 `true` 且已确定要问的问题，主 grill 才汇总向用户提问。只有主 grill 可经翻译者把问题转给用户。
 
 ## 面板运维队列、派工与回报
 
